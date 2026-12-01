@@ -9,6 +9,7 @@ from pathlib import Path
 from gotobi_lab.calendar.classifications import (
     classify_date,
     event_to_row,
+    iter_calendar_days,
 )
 from gotobi_lab.calendar.gotobi_dates import (
     generate_gotobi_events,
@@ -107,25 +108,39 @@ def main() -> None:
         for session in previous_sessions + next_sessions
     ]
 
+    # Important: classify EVERY calendar day, not only Gotobi dates.
+    calendar_days = list(
+        iter_calendar_days(args.start_year, args.end_year)
+    )
+
     classification_rows = [
         classify_date(
-            event.original_date,
+            day,
             calendar,
             original_dates,
         )
-        for event in events
+        for day in calendar_days
     ]
+
+    if len(classification_rows) != len(calendar_days):
+        raise RuntimeError(
+            "Daily classification count does not match calendar-day count."
+        )
 
     output_dir = PROJECT_ROOT / "data" / "processed"
 
     write_csv(output_dir / "gotobi_events.csv", event_rows)
     write_csv(output_dir / "adjusted_sessions.csv", session_rows)
-    write_csv(output_dir / "date_classifications.csv", classification_rows)
+    write_csv(
+        output_dir / "date_classifications.csv",
+        classification_rows,
+    )
 
     print(f"Research range: {args.start_year}–{args.end_year}")
     print(f"Original Gotobi events: {len(events)}")
     print(f"Previous-adjustment sessions: {len(previous_sessions)}")
     print(f"Next-adjustment sessions: {len(next_sessions)}")
+    print(f"Daily classifications: {len(classification_rows)}")
     print(f"Output directory: {output_dir}")
 
 
