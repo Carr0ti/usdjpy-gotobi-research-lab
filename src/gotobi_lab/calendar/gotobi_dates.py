@@ -25,6 +25,12 @@ class GotobiEvent:
     previous_adjusted_date: date
     next_adjusted_date: date
     original_closure_reasons: tuple[str, ...]
+    previous_adjustment_path: tuple[
+        tuple[str, tuple[str, ...]], ...
+    ] = ()
+    next_adjustment_path: tuple[
+        tuple[str, tuple[str, ...]], ...
+    ] = ()
 
     @property
     def original_date_was_business_day(self) -> bool:
@@ -36,11 +42,8 @@ def generate_original_gotobi_dates(
     end_year: int,
     gotobi_days: Iterable[int] = GOTOBI_DAYS,
 ) -> list[date]:
-    """Generate valid Gotobi dates in the requested years.
+    """Generate valid Gotobi dates. February 30 is never invented."""
 
-    The 30th is included only in months that actually have a 30th.
-    February is never converted into a month-end Gotobi date.
-    """
     if start_year > end_year:
         raise ValueError("start_year must not exceed end_year")
 
@@ -62,40 +65,50 @@ def generate_original_gotobi_dates(
     return dates
 
 
+def _freeze_trace(
+    trace: list[dict[str, object]],
+) -> tuple[tuple[str, tuple[str, ...]], ...]:
+    return tuple(
+        (
+            str(item["date"]),
+            tuple(str(reason) for reason in item["reasons"]),
+        )
+        for item in trace
+    )
+
+
 def generate_gotobi_events(
     start_year: int,
     end_year: int,
     calendar: HolidayCalendar,
     gotobi_days: Iterable[int] = GOTOBI_DAYS,
 ) -> list[GotobiEvent]:
-    """Generate Gotobi events with previous and next business-day dates.
+    """Generate Gotobi events with independent previous/next adjustments."""
 
-    Only the requested research years are required initially.
-    If an adjustment crosses a year boundary, the holiday calendar
-    validates that adjacent date when it is actually evaluated.
-    """
     calendar.validate_year_coverage(start_year, end_year)
 
     events: list[GotobiEvent] = []
 
-    original_dates = generate_original_gotobi_dates(
-        start_year,
-        end_year,
-        gotobi_days,
-    )
+    for original_date in generate_original_gotobi_dates(
+        start_year, end_year, gotobi_days
+    ):
+        original_reasons = tuple(calendar.closure_reasons(original_date))
 
-    for original_date in original_dates:
-        reasons = tuple(calendar.closure_reasons(original_date))
-
-        previous_date = calendar.previous_business_day(original_date)
-        next_date = calendar.next_business_day(original_date)
+        previous_date, previous_trace = calendar.adjustment_trace(
+            original_date, "previous"
+        )
+        next_date, next_trace = calendar.adjustment_trace(
+            original_date, "next"
+        )
 
         events.append(
             GotobiEvent(
                 original_date=original_date,
                 previous_adjusted_date=previous_date,
                 next_adjusted_date=next_date,
-                original_closure_reasons=reasons,
+                original_closure_reasons=original_reasons,
+                previous_adjustment_path=_freeze_trace(previous_trace),
+                next_adjustment_path=_freeze_trace(next_trace),
             )
         )
 
@@ -106,20 +119,19 @@ def group_adjusted_sessions(
     events: Iterable[GotobiEvent],
     convention: str,
 ) -> list[dict[str, object]]:
-    """Group events that map to the same adjusted trading session."""
+    """Group events mapping to the same adjusted session."""
+
     if convention not in (PREVIOUS_CONVENTION, NEXT_CONVENTION):
-        raise ValueError(
-            f"Unsupported adjustment convention: {convention}"
-        )
+        raise ValueError(f"Unsupported adjustment convention: {convention}")
 
     grouped: dict[date, list[date]] = defaultdict(list)
 
     for event in events:
-        if convention == PREVIOUS_CONVENTION:
-            adjusted_date = event.previous_adjusted_date
-        else:
-            adjusted_date = event.next_adjusted_date
-
+        adjusted_date = (
+            event.previous_adjusted_date
+            if convention == PREVIOUS_CONVENTION
+            else event.next_adjusted_date
+        )
         grouped[adjusted_date].append(event.original_date)
 
     sessions: list[dict[str, object]] = []
