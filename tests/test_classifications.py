@@ -1,4 +1,3 @@
-
 """Tests for daily research date classifications."""
 
 from datetime import date
@@ -75,9 +74,10 @@ def test_substitute_and_citizens_holiday_flags(tmp_path):
 
 def test_full_daily_range_contains_all_days():
     days = list(iter_calendar_days(2003, 2026))
+    day_strings = {day.isoformat() for day in days}
 
     assert len(days) == 8766
     assert days[0] == date(2003, 1, 1)
     assert days[-1] == date(2026, 12, 31)
-    assert date(2024, 2, 29) in days
-    assert date(2025, 2, 29) not in days
+    assert "2024-02-29" in day_strings
+    assert "2025-02-29" not in day_strings
