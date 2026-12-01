@@ -1,0 +1,58 @@
+name: Generate Gotobi Calendar
+
+on:
+  workflow_dispatch:
+    inputs:
+      start_year:
+        description: "First research year"
+        required: true
+        default: "2003"
+        type: string
+      end_year:
+        description: "Last research year"
+        required: true
+        default: "2026"
+        type: string
+
+permissions:
+  contents: read
+
+jobs:
+  generate-calendar:
+    name: Download holidays and generate calendar
+    runs-on: ubuntu-latest
+
+    steps:
+      - name: Check out repository
+        uses: actions/checkout@v4
+
+      - name: Set up Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+
+      - name: Install project
+        run: |
+          python -m pip install --upgrade pip
+          python -m pip install -e .
+
+      - name: Download official Japanese holidays
+        run: python scripts/download_japan_holidays.py
+
+      - name: Generate Gotobi calendar
+        run: |
+          python scripts/generate_calendar.py \
+            --start-year "${{ inputs.start_year }}" \
+            --end-year "${{ inputs.end_year }}"
+
+      - name: Upload calendar datasets
+        uses: actions/upload-artifact@v4
+        with:
+          name: gotobi-calendar-${{ inputs.start_year }}-${{ inputs.end_year }}
+          path: |
+            data/calendar/jp_public_holidays.csv
+            data/processed/gotobi_events.csv
+            data/processed/adjusted_sessions.csv
+            data/processed/date_classifications.csv
+          if-no-files-found: error
+          retention-days: 90
