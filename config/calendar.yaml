@@ -1,4 +1,3 @@
-
 calendar:
   timezone: "Asia/Tokyo"
 
@@ -8,8 +7,8 @@ calendar:
   alternative_convention: "next_business_day"
 
   years:
-    - 2027
-    - 2028
+    start: 2003
+    end: 2026
 
   weekend_days:
     - 5
@@ -18,7 +17,9 @@ calendar:
   japanese_public_holidays:
     enabled: true
     source: "Japan Cabinet Office"
+    source_url: "https://www8.cao.go.jp/chosei/shukujitsu/syukujitsu.csv"
     require_verified_dates: true
+    data_file: "data/calendar/jp_public_holidays.csv"
 
   substitute_holidays:
     enabled: true
