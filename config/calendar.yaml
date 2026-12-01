@@ -1,3 +1,4 @@
+
 calendar:
   timezone: "Asia/Tokyo"
 
@@ -22,6 +23,9 @@ calendar:
     data_file: "data/calendar/jp_public_holidays.csv"
 
   substitute_holidays:
+    enabled: true
+
+  citizens_holidays:
     enabled: true
 
   customary_bank_closures:
