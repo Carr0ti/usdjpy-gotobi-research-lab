@@ -1,0 +1,43 @@
+
+calendar:
+  timezone: "Asia/Tokyo"
+
+  original_gotobi_days: [5, 10, 15, 20, 25, 30]
+
+  primary_convention: "previous_business_day"
+  alternative_convention: "next_business_day"
+
+  years:
+    - 2027
+    - 2028
+
+  weekend_days:
+    - 5
+    - 6
+
+  japanese_public_holidays:
+    enabled: true
+    source: "Japan Cabinet Office"
+    require_verified_dates: true
+
+  substitute_holidays:
+    enabled: true
+
+  customary_bank_closures:
+    enabled: true
+    dates:
+      - "01-01"
+      - "01-02"
+      - "01-03"
+      - "12-31"
+
+  closure_classification:
+    public_holiday: "official_public_holiday"
+    customary_closure: "customary_bank_closure"
+    weekend: "weekend"
+
+  preserve_original_dates: true
+  preserve_adjustment_reason: true
+  deduplicate_adjusted_sessions: true
+
+  provisional_future_holidays: true
