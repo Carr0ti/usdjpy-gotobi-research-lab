@@ -1,0 +1,48 @@
+
+mode: "paper"
+
+safety:
+  paper_trading_only: true
+  allow_real_orders: false
+  allow_private_api: false
+  allow_withdrawals: false
+
+price_selection:
+  long:
+    open: "ask"
+    close: "bid"
+
+  short:
+    open: "bid"
+    close: "ask"
+
+simulation:
+  require_valid_quote: true
+  reject_stale_quotes: true
+  reject_missing_quotes: true
+
+  execution_delays_seconds: [0, 1, 3, 5, 10]
+
+  missing_data_policy: "no_fill"
+
+fees:
+  configured: false
+  note: "Must be configured from verified instrument fee assumptions before final backtests."
+
+slippage:
+  configured: false
+  model: "configurable"
+
+  note: "Must be calibrated or stress-tested before final performance claims."
+
+contract:
+  require_verified_metadata: true
+  allow_unknown_multiplier: false
+  allow_unknown_precision: false
+
+accounting:
+  store_gross_pnl: true
+  store_fees: true
+  store_slippage: true
+  store_net_pnl: true
+  store_execution_delay: true
