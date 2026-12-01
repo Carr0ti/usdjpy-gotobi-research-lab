@@ -1,3 +1,4 @@
+
 """Tests for original Gotobi dates and adjustment conventions."""
 
 from datetime import date
@@ -39,7 +40,6 @@ def test_original_gotobi_dates_include_expected_days():
 def test_february_30_is_not_invented():
     dates = generate_original_gotobi_dates(2027, 2027)
 
-    assert date(2027, 2, 30) not in dates
     assert not any(
         day.month == 2 and day.day == 30
         for day in dates
@@ -65,7 +65,7 @@ def test_weekend_gotobi_has_independent_adjustments(holiday_calendar):
     assert "weekend" in march_event.original_closure_reasons
 
 
-def test_business_day_remains_unadjusted(holiday_calendar):
+def test_weekend_gotobi_is_adjusted(holiday_calendar):
     events = generate_gotobi_events(
         2027,
         2027,
@@ -79,7 +79,6 @@ def test_business_day_remains_unadjusted(holiday_calendar):
         if item.original_date == date(2027, 1, 10)
     )
 
-    # January 10, 2027 is a Sunday, so it must be adjusted.
     assert event.previous_adjusted_date != event.original_date
     assert event.next_adjusted_date != event.original_date
 
@@ -97,15 +96,18 @@ def test_duplicate_adjusted_sessions_are_grouped(holiday_calendar):
         "previous_business_day",
     )
 
-    merged = [
+    may_session = next(
         session
         for session in previous_sessions
-        if session["is_merged_session"]
-    ]
+        if session["adjusted_date"] == date(2027, 5, 4)
+    )
 
-    assert len(merged) == 1
-    assert merged[0]["adjusted_date"] == date(2027, 5, 4)
-    assert merged[0]["source_event_count"] == 2
+    assert may_session["is_merged_session"] is True
+    assert may_session["source_event_count"] == 2
+    assert may_session["original_dates"] == [
+        date(2027, 5, 5),
+        date(2027, 5, 6),
+    ]
 
 
 def test_invalid_convention_is_rejected(holiday_calendar):
