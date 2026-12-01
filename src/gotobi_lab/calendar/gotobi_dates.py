@@ -68,7 +68,7 @@ def generate_gotobi_events(
     gotobi_days: Iterable[int] = GOTOBI_DAYS,
 ) -> list[GotobiEvent]:
     """Generate Gotobi events with previous and next business-day dates."""
-    calendar.validate_year_coverage(start_year, end_year)
+    calendar.validate_year_coverage(start_year - 1, end_year + 1)
 
     events: list[GotobiEvent] = []
 
