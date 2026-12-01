@@ -1,0 +1,42 @@
+
+project:
+  name: "USDJPY Gotobi Research Lab"
+  version: "0.1.0"
+  environment: "research"
+
+timezone:
+  storage: "UTC"
+  research: "Asia/Tokyo"
+
+research:
+  symbol: "USDJPY"
+  fixing_time: "09:55"
+  fixing_timezone: "Asia/Tokyo"
+
+  historical_data_priority:
+    - "dukascopy_spot"
+    - "bitget_usdjpyusdt"
+
+  execution_targets:
+    - "spot_reference"
+    - "bitget_simulation"
+
+calendar:
+  original_gotobi_days: [5, 10, 15, 20, 25, 30]
+  primary_adjustment: "previous_business_day"
+  alternative_adjustment: "next_business_day"
+
+storage:
+  backend: "sqlite"
+  database_path: "data/gotobi_lab.sqlite3"
+
+paths:
+  raw_data: "data/raw"
+  processed_data: "data/processed"
+  reports: "data/reports"
+
+safety:
+  paper_trading_only: true
+  allow_real_orders: false
+  allow_private_trading_api: false
+  allow_withdrawals: false
