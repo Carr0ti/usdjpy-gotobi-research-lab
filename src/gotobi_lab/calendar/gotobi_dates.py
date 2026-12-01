@@ -1,3 +1,4 @@
+
 """Original Gotobi dates and business-day adjustment conventions."""
 
 from __future__ import annotations
@@ -35,10 +36,10 @@ def generate_original_gotobi_dates(
     end_year: int,
     gotobi_days: Iterable[int] = GOTOBI_DAYS,
 ) -> list[date]:
-    """Generate valid 5/10/15/20/25/30 dates in the requested years.
+    """Generate valid Gotobi dates in the requested years.
 
     The 30th is included only in months that actually have a 30th.
-    February is never changed into a month-end Gotobi date.
+    February is never converted into a month-end Gotobi date.
     """
     if start_year > end_year:
         raise ValueError("start_year must not exceed end_year")
@@ -67,16 +68,23 @@ def generate_gotobi_events(
     calendar: HolidayCalendar,
     gotobi_days: Iterable[int] = GOTOBI_DAYS,
 ) -> list[GotobiEvent]:
-    """Generate Gotobi events with previous and next business-day dates."""
-    calendar.validate_year_coverage(start_year - 1, end_year + 1)
+    """Generate Gotobi events with previous and next business-day dates.
+
+    Only the requested research years are required initially.
+    If an adjustment crosses a year boundary, the holiday calendar
+    validates that adjacent date when it is actually evaluated.
+    """
+    calendar.validate_year_coverage(start_year, end_year)
 
     events: list[GotobiEvent] = []
 
-    for original_date in generate_original_gotobi_dates(
+    original_dates = generate_original_gotobi_dates(
         start_year,
         end_year,
         gotobi_days,
-    ):
+    )
+
+    for original_date in original_dates:
         reasons = tuple(calendar.closure_reasons(original_date))
 
         previous_date = calendar.previous_business_day(original_date)
