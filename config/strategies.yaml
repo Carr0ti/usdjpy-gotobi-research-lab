@@ -1,0 +1,68 @@
+
+global:
+  fixing_time: "09:55"
+  timezone: "Asia/Tokyo"
+
+  calendar_conventions:
+    - "original_date"
+    - "previous_business_day"
+    - "next_business_day"
+
+  control_groups:
+    - "ordinary_tuesday_thursday"
+    - "ordinary_friday"
+
+pre_fix_long:
+  enabled: true
+  direction: "long"
+
+  entry_times:
+    - "03:00"
+    - "04:00"
+    - "08:00"
+    - "09:00"
+
+  exit_time: "09:55"
+
+  monday_policy:
+    require_valid_market_quotes: true
+    skip_if_market_closed: true
+
+post_fix_short:
+  enabled: true
+  direction: "short"
+
+  entry_time: "09:55"
+
+  exit_times:
+    - "10:00"
+    - "10:05"
+    - "10:10"
+    - "10:20"
+    - "10:25"
+    - "10:55"
+
+  primary_exit_time: "10:20"
+
+combined:
+  enabled: true
+  sequence:
+    - "pre_fix_long"
+    - "post_fix_short"
+
+  primary_pre_fix_entry: "03:00"
+  pre_fix_exit: "09:55"
+  post_fix_entry: "09:55"
+  post_fix_exit: "10:20"
+
+  separate_trade_accounting: true
+
+experiments:
+  execution_delays_seconds: [0, 1, 3, 5, 10]
+
+  include_gotobi_fridays: true
+  include_ordinary_fridays: true
+  include_monday_sessions: true
+
+  pre_2023_comparison: true
+  post_2023_comparison: true
