@@ -1,0 +1,49 @@
+
+instruments:
+  dukascopy_spot:
+    enabled: true
+    provider: "Dukascopy"
+    symbol: "USDJPY"
+    market_type: "spot_fx"
+    role: "independent_spot_reference"
+
+    price_fields:
+      bid: true
+      ask: true
+
+    timestamp_timezone: "UTC"
+
+    historical:
+      enabled: true
+      preferred_resolution: "tick"
+
+    live:
+      enabled: false
+
+  bitget_usdjpyusdt:
+    enabled: true
+    provider: "Bitget"
+    symbol: "USDJPYUSDT"
+    market_type: "exchange_derivative"
+    role: "paper_execution_target"
+
+    product_type: "UNVERIFIED"
+    contract_multiplier: null
+    price_precision: null
+    quantity_precision: null
+    tick_size: null
+    quantity_step: null
+
+    metadata_verification_required: true
+
+    historical:
+      enabled: true
+      preferred_resolution: "available"
+
+    live:
+      enabled: true
+      source: "public_websocket"
+      snapshot_interval_seconds: 1
+
+    private_api:
+      enabled: false
