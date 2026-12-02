@@ -1,0 +1,61 @@
+
+name: Dukascopy Format Probe
+
+on:
+  workflow_dispatch:
+    inputs:
+      test_date:
+        description: "UTC date to inspect (YYYY-MM-DD)"
+        required: true
+        default: "2026-11-30"
+        type: string
+      test_hour:
+        description: "UTC hour for hourly-file sample (0-23)"
+        required: true
+        default: "12"
+        type: string
+
+permissions:
+  contents: read
+
+concurrency:
+  group: dukascopy-format-probe-${{ github.ref }}
+  cancel-in-progress: false
+
+jobs:
+  probe:
+    name: Inspect daily and hourly BI5 files
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+
+    steps:
+      - name: Check out repository
+        uses: actions/checkout@v4
+
+      - name: Set up Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+
+      - name: Install requests
+        run: |
+          python -m pip install --upgrade pip
+          pip install "requests>=2.31,<3.0"
+
+      - name: Probe Dukascopy formats
+        env:
+          TEST_DATE: ${{ inputs.test_date }}
+          TEST_HOUR: ${{ inputs.test_hour }}
+        run: |
+          python scripts/probe_dukascopy_format.py \
+            --date "$TEST_DATE" \
+            --hour "$TEST_HOUR"
+
+      - name: Upload raw files and diagnostic report
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: dukascopy-format-probe-${{ github.run_id }}
+          path: data/dukascopy_probe/
+          if-no-files-found: warn
+          retention-days: 30
