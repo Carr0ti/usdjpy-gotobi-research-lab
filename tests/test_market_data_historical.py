@@ -87,7 +87,7 @@ def test_daily_download_saves_raw_file_hash_and_ticks(db):
     payload = make_bi5([161, 43_200_253])
 
     def fake_fetch(url):
-        assert url.endswith("/2026/10/27_ticks.bi5")
+        assert url.endswith("/27_ticks.bi5")
         return payload, "downloaded", 200, None
 
     result = historical.download_day(
@@ -140,8 +140,11 @@ def test_legacy_fallback_occurs_only_after_daily_404(db):
 
     def fake_fetch(url):
         calls.append(url)
-        if url.endswith("_ticks.bi5"):
+
+        # Match only the daily file, not hourly files such as 12h_ticks.bi5.
+        if url.endswith("/27_ticks.bi5"):
             return None, "not_found", 404, "HTTP 404"
+
         return make_bi5([1000]), "downloaded", 200, None
 
     result = historical.download_day(
