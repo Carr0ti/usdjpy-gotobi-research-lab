@@ -1,5 +1,4 @@
-
-"""Small public-data connectivity tests for Dukascopy and Bitget."""
+"""Resilient public-data smoke tests for Dukascopy and Bitget."""
 
 from __future__ import annotations
 
@@ -11,7 +10,6 @@ import time
 from datetime import date, datetime, time as dt_time, timedelta, timezone
 from pathlib import Path
 from typing import Any
-from urllib.parse import urlencode
 
 import requests
 
@@ -20,8 +18,10 @@ BITGET_BASE = "https://api.bitget.com"
 DUKASCOPY_BASE = "https://datafeed.dukascopy.com/datafeed"
 BITGET_PRODUCT_TYPE = "USDT-FUTURES"
 BITGET_SYMBOL = "USDJPYUSDT"
-REQUEST_TIMEOUT = 30
-USER_AGENT = "USDJPY-Gotobi-Research-Lab/0.1"
+REQUEST_TIMEOUT = (10, 25)
+MAX_RETRIES = 3
+RETRYABLE_STATUS_CODES = {408, 425, 429, 500, 502, 503, 504}
+USER_AGENT = "USDJPY-Gotobi-Research-Lab/0.2"
 
 
 class MarketDataError(RuntimeError):
@@ -35,21 +35,54 @@ def utc_timestamp(value: datetime) -> int:
     return int(value.astimezone(timezone.utc).timestamp() * 1000)
 
 
+def _request_with_retries(
+    url: str,
+    params: dict[str, Any] | None = None,
+) -> requests.Response:
+    """Retry transient network and server errors with bounded backoff."""
+    headers = {"User-Agent": USER_AGENT}
+    last_error: Exception | None = None
+
+    for attempt in range(MAX_RETRIES):
+        try:
+            response = requests.get(
+                url,
+                params=params,
+                headers=headers,
+                timeout=REQUEST_TIMEOUT,
+            )
+
+            if response.status_code in RETRYABLE_STATUS_CODES:
+                last_error = MarketDataError(
+                    f"Temporary HTTP {response.status_code} from {response.url}"
+                )
+                if attempt + 1 < MAX_RETRIES:
+                    time.sleep(1.5 * (2**attempt))
+                    continue
+
+            return response
+
+        except requests.RequestException as exc:
+            last_error = exc
+            if attempt + 1 < MAX_RETRIES:
+                time.sleep(1.5 * (2**attempt))
+
+    raise MarketDataError(
+        f"Request failed after {MAX_RETRIES} attempts: {url}. "
+        f"Last error: {last_error}"
+    ) from last_error
+
+
 def decode_dukascopy_bi5(
     payload: bytes,
     hour_start: datetime,
     point_value: float = 1000.0,
 ) -> list[dict[str, Any]]:
-    """Decode one Dukascopy hourly USDJPY tick file.
-
-    Record layout: big-endian uint32 timestamp, uint32 ask, uint32 bid,
-    float32 ask volume, float32 bid volume.
-    """
+    """Decode a Dukascopy hourly USDJPY BI5 tick file."""
     if hour_start.tzinfo is None:
         raise ValueError("hour_start must be timezone-aware")
     if point_value <= 0:
         raise ValueError("point_value must be positive")
-
     if not payload:
         return []
 
@@ -67,13 +100,16 @@ def decode_dukascopy_bi5(
     hour_start = hour_start.astimezone(timezone.utc).replace(
         minute=0, second=0, microsecond=0
     )
-
     ticks: list[dict[str, Any]] = []
 
     for offset in range(0, len(raw), record_size):
         milliseconds, ask_raw, bid_raw, ask_volume, bid_volume = struct.unpack(
             ">IIIff", raw[offset : offset + record_size]
         )
+
+        # The first field is milliseconds relative to the start of the hour.
+        if milliseconds >= 3_600_000:
+            continue
 
         timestamp = hour_start + timedelta(milliseconds=milliseconds)
         ask = ask_raw / point_value
@@ -97,13 +133,7 @@ def decode_dukascopy_bi5(
 
 
 def _get_json(url: str, params: dict[str, Any] | None = None) -> dict[str, Any]:
-    headers = {"User-Agent": USER_AGENT}
-    response = requests.get(
-        url,
-        params=params,
-        headers=headers,
-        timeout=REQUEST_TIMEOUT,
-    )
+    response = _request_with_retries(url, params)
 
     if response.status_code == 404:
         raise MarketDataError(f"Resource not found: {response.url}")
@@ -143,7 +173,6 @@ def fetch_bitget_contracts() -> list[dict[str, Any]]:
 def fetch_bitget_usdjpy_contract() -> dict[str, Any]:
     """Find the exact USDJPYUSDT contract; never assume it exists."""
     contracts = fetch_bitget_contracts()
-
     matches = [
         item
         for item in contracts
@@ -199,58 +228,204 @@ def fetch_bitget_candles(
 
     normalized = []
     for candle in candles:
-        if not isinstance(candle, list) or len(candle) < 5:
-            continue
-        normalized.append(candle)
+        if isinstance(candle, list) and len(candle) >= 5:
+            normalized.append(candle)
 
     normalized.sort(key=lambda item: int(item[0]))
     return normalized
 
 
-def fetch_dukascopy_day(day: date) -> list[dict[str, Any]]:
-    """Download all available hourly USDJPY BI5 files for one UTC date."""
+def fetch_dukascopy_hour(
+    day: date,
+    hour: int,
+) -> tuple[list[dict[str, Any]], str]:
+    """Fetch one hourly BI5 file. Return ticks and its request classification."""
+    if not 0 <= hour <= 23:
+        raise ValueError("hour must be between 0 and 23")
+
+    hour_start = datetime.combine(
+        day,
+        dt_time(hour=hour),
+        tzinfo=timezone.utc,
+    )
+
+    # Dukascopy uses zero-indexed months in its datafeed path.
+    url = (
+        f"{DUKASCOPY_BASE}/USDJPY/"
+        f"{day.year}/{day.month - 1:02d}/{day.day:02d}/"
+        f"{hour:02d}h_ticks.bi5"
+    )
+
+    response = _request_with_retries(url)
+
+    if response.status_code == 404:
+        return [], "not_found"
+
+    response.raise_for_status()
+
+    if not response.content:
+        return [], "empty"
+
+    ticks = decode_dukascopy_bi5(response.content, hour_start)
+    if not ticks:
+        return [], "empty"
+
+    return ticks, "success"
+
+
+def fetch_dukascopy_day(day: date) -> dict[str, Any]:
+    """Fetch all 24 hourly files without discarding successful hours."""
     ticks: list[dict[str, Any]] = []
-    missing_hours: list[int] = []
+    hour_results: list[dict[str, Any]] = []
 
     for hour in range(24):
-        hour_start = datetime.combine(
-            day,
-            dt_time(hour=hour),
-            tzinfo=timezone.utc,
-        )
+        try:
+            hour_ticks, status = fetch_dukascopy_hour(day, hour)
+            ticks.extend(hour_ticks)
+            hour_results.append(
+                {
+                    "hour_utc": hour,
+                    "status": status,
+                    "tick_count": len(hour_ticks),
+                }
+            )
+        except Exception as exc:
+            hour_results.append(
+                {
+                    "hour_utc": hour,
+                    "status": "failed",
+                    "tick_count": 0,
+                    "error": str(exc),
+                }
+            )
 
-        # Dukascopy uses zero-indexed months in its datafeed path.
-        url = (
-            f"{DUKASCOPY_BASE}/USDJPY/"
-            f"{day.year}/{day.month - 1:02d}/{day.day:02d}/"
-            f"{hour:02d}h_ticks.bi5"
-        )
-
-        response = requests.get(
-            url,
-            headers={"User-Agent": USER_AGENT},
-            timeout=REQUEST_TIMEOUT,
-        )
-
-        if response.status_code == 404:
-            missing_hours.append(hour)
-            continue
-
-        response.raise_for_status()
-
-        if not response.content:
-            missing_hours.append(hour)
-            continue
-
-        hour_ticks = decode_dukascopy_bi5(response.content, hour_start)
-        ticks.extend(hour_ticks)
-
-        # Be polite to the data provider.
+        # Keep requests spaced out, including after failed hours.
         time.sleep(0.15)
 
     ticks.sort(key=lambda item: item["timestamp_ms"])
 
-    return ticks
+    failed_hours = [
+        item["hour_utc"]
+        for item in hour_results
+        if item["status"] == "failed"
+    ]
+    missing_hours = [
+        item["hour_utc"]
+        for item in hour_results
+        if item["status"] in {"not_found", "empty"}
+    ]
+
+    return {
+        "ticks": ticks,
+        "hour_results": hour_results,
+        "failed_hours": failed_hours,
+        "missing_or_empty_hours": missing_hours,
+        "successful_hours": sum(
+            item["status"] == "success" for item in hour_results
+        ),
+    }
+
+
+def _number(value: Any, field: str) -> float:
+    try:
+        result = float(value)
+    except (TypeError, ValueError) as exc:
+        raise MarketDataError(f"Invalid candle {field}: {value!r}") from exc
+
+    if result != result or result in (float("inf"), float("-inf")):
+        raise MarketDataError(f"Non-finite candle {field}: {value!r}")
+
+    return result
+
+
+def normalize_bitget_candles(
+    candles: list[list[str]],
+    start: datetime,
+    end: datetime,
+) -> tuple[list[dict[str, Any]], dict[str, Any]]:
+    """Validate candle values and summarize timestamp/volume quality."""
+    start_ms = utc_timestamp(start)
+    end_ms = utc_timestamp(end)
+    rows: list[dict[str, Any]] = []
+    seen_timestamps: set[int] = set()
+    duplicate_timestamps: list[int] = []
+    invalid_candles = 0
+
+    for candle in candles:
+        try:
+            timestamp_ms = int(candle[0])
+            if timestamp_ms < start_ms or timestamp_ms >= end_ms:
+                continue
+
+            open_price = _number(candle[1], "open")
+            high_price = _number(candle[2], "high")
+            low_price = _number(candle[3], "low")
+            close_price = _number(candle[4], "close")
+            base_volume = _number(candle[5], "base_volume") if len(candle) > 5 else 0.0
+            quote_volume = _number(candle[6], "quote_volume") if len(candle) > 6 else 0.0
+
+            if (
+                min(open_price, high_price, low_price, close_price) <= 0
+                or high_price < max(open_price, close_price, low_price)
+                or low_price > min(open_price, close_price, high_price)
+                or base_volume < 0
+                or quote_volume < 0
+            ):
+                raise MarketDataError("Candle OHLC or volume relationship is invalid")
+
+            if timestamp_ms in seen_timestamps:
+                duplicate_timestamps.append(timestamp_ms)
+                continue
+
+            seen_timestamps.add(timestamp_ms)
+            rows.append(
+                {
+                    "timestamp_ms": timestamp_ms,
+                    "timestamp_utc": datetime.fromtimestamp(
+                        timestamp_ms / 1000,
+                        tz=timezone.utc,
+                    ).isoformat(),
+                    "open": open_price,
+                    "high": high_price,
+                    "low": low_price,
+                    "close": close_price,
+                    "base_volume": base_volume,
+                    "quote_volume": quote_volume,
+                    "zero_volume": base_volume == 0 and quote_volume == 0,
+                }
+            )
+        except (IndexError, TypeError, ValueError, MarketDataError):
+            invalid_candles += 1
+
+    rows.sort(key=lambda item: item["timestamp_ms"])
+    timestamps = [item["timestamp_ms"] for item in rows]
+    gaps = []
+
+    for previous, current in zip(timestamps, timestamps[1:]):
+        difference = current - previous
+        if difference > 60_000:
+            gaps.append(
+                {
+                    "after_timestamp_ms": previous,
+                    "before_timestamp_ms": current,
+                    "missing_minutes": difference // 60_000 - 1,
+                }
+            )
+
+    quality = {
+        "returned_candle_count": len(candles),
+        "valid_candle_count": len(rows),
+        "invalid_candle_count": invalid_candles,
+        "duplicate_timestamp_count": len(duplicate_timestamps),
+        "duplicate_timestamps_ms": duplicate_timestamps,
+        "zero_volume_candle_count": sum(row["zero_volume"] for row in rows),
+        "nonzero_volume_candle_count": sum(not row["zero_volume"] for row in rows),
+        "total_base_volume": sum(row["base_volume"] for row in rows),
+        "total_quote_volume": sum(row["quote_volume"] for row in rows),
+        "missing_intervals": gaps,
+    }
+
+    return rows, quality
 
 
 def write_csv(path: Path, rows: list[dict[str, Any]]) -> None:
@@ -266,31 +441,46 @@ def write_csv(path: Path, rows: list[dict[str, Any]]) -> None:
 
 
 def run_smoke_test(test_date: date, output_dir: Path) -> dict[str, Any]:
-    """Run both providers and save raw/normalized smoke-test outputs."""
+    """Run both providers and preserve each provider's independent result."""
     output_dir.mkdir(parents=True, exist_ok=True)
 
     report: dict[str, Any] = {
         "test_date_utc": test_date.isoformat(),
         "generated_at_utc": datetime.now(timezone.utc).isoformat(),
         "paper_trading_only": True,
+        "overall_status": "failed",
         "providers": {},
     }
 
-    # Dukascopy tick test
+    # Dukascopy: keep successful hours even if other hours fail.
     try:
-        ticks = fetch_dukascopy_day(test_date)
+        result = fetch_dukascopy_day(test_date)
+        ticks = result["ticks"]
+
         if not ticks:
-            raise MarketDataError("No Dukascopy ticks returned for this date")
+            raise MarketDataError(
+                "No Dukascopy ticks were recovered. "
+                f"Failed hours: {result['failed_hours']}; "
+                f"missing/empty hours: {result['missing_or_empty_hours']}"
+            )
 
         write_csv(output_dir / "dukascopy_usdjpy_ticks.csv", ticks)
 
+        provider_status = (
+            "partial_success" if result["failed_hours"] else "success"
+        )
+
         report["providers"]["dukascopy"] = {
-            "status": "success",
+            "status": provider_status,
             "tick_count": len(ticks),
             "first_timestamp_utc": ticks[0]["timestamp_utc"],
             "last_timestamp_utc": ticks[-1]["timestamp_utc"],
             "first_bid": ticks[0]["bid"],
             "first_ask": ticks[0]["ask"],
+            "successful_hours": result["successful_hours"],
+            "failed_hours": result["failed_hours"],
+            "missing_or_empty_hours": result["missing_or_empty_hours"],
+            "hour_results": result["hour_results"],
         }
     except Exception as exc:
         report["providers"]["dukascopy"] = {
@@ -298,7 +488,7 @@ def run_smoke_test(test_date: date, output_dir: Path) -> dict[str, Any]:
             "error": str(exc),
         }
 
-    # Bitget contract metadata and one-hour candle sample
+    # Bitget: contract metadata and one-hour candle sample.
     try:
         contract = fetch_bitget_usdjpy_contract()
 
@@ -310,28 +500,15 @@ def run_smoke_test(test_date: date, output_dir: Path) -> dict[str, Any]:
         end = start + timedelta(hours=1)
 
         candles = fetch_bitget_candles(start, end, limit=100)
-        if not candles:
-            raise MarketDataError("No Bitget candles returned for the sample window")
+        rows, quality = normalize_bitget_candles(candles, start, end)
 
-        candle_rows = []
-        for candle in candles:
-            candle_rows.append(
-                {
-                    "timestamp_ms": int(candle[0]),
-                    "timestamp_utc": datetime.fromtimestamp(
-                        int(candle[0]) / 1000,
-                        tz=timezone.utc,
-                    ).isoformat(),
-                    "open": candle[1],
-                    "high": candle[2],
-                    "low": candle[3],
-                    "close": candle[4],
-                    "base_volume": candle[5] if len(candle) > 5 else None,
-                    "quote_volume": candle[6] if len(candle) > 6 else None,
-                }
+        if not rows:
+            raise MarketDataError(
+                "No valid Bitget candles returned for the sample window. "
+                f"Quality report: {quality}"
             )
 
-        write_csv(output_dir / "bitget_usdjpyusdt_1m.csv", candle_rows)
+        write_csv(output_dir / "bitget_usdjpyusdt_1m.csv", rows)
 
         (output_dir / "bitget_contract_metadata.json").write_text(
             json.dumps(contract, indent=2, ensure_ascii=False),
@@ -339,13 +516,14 @@ def run_smoke_test(test_date: date, output_dir: Path) -> dict[str, Any]:
         )
 
         report["providers"]["bitget_usdjpyusdt"] = {
-            "status": "success",
+            "status": "success" if quality["invalid_candle_count"] == 0 else "partial_success",
             "symbol": contract.get("symbol"),
             "product_type": BITGET_PRODUCT_TYPE,
             "contract_metadata": contract,
-            "candle_count": len(candle_rows),
-            "first_timestamp_utc": candle_rows[0]["timestamp_utc"],
-            "last_timestamp_utc": candle_rows[-1]["timestamp_utc"],
+            "candle_count": len(rows),
+            "first_timestamp_utc": rows[0]["timestamp_utc"],
+            "last_timestamp_utc": rows[-1]["timestamp_utc"],
+            "quality": quality,
         }
     except Exception as exc:
         report["providers"]["bitget_usdjpyusdt"] = {
@@ -353,18 +531,24 @@ def run_smoke_test(test_date: date, output_dir: Path) -> dict[str, Any]:
             "error": str(exc),
         }
 
-    (output_dir / "smoke_test_report.json").write_text(
-        json.dumps(report, indent=2, ensure_ascii=False),
-        encoding="utf-8",
-    )
-
     statuses = [
         provider["status"]
         for provider in report["providers"].values()
     ]
-    if not statuses or any(status != "success" for status in statuses):
-        raise MarketDataError(
-            "One or more providers failed. Inspect smoke_test_report.json."
-        )
+    successful_count = sum(
+        status in {"success", "partial_success"} for status in statuses
+    )
+
+    if successful_count == 0:
+        report["overall_status"] = "failed"
+    elif any(status != "success" for status in statuses):
+        report["overall_status"] = "partial_success"
+    else:
+        report["overall_status"] = "success"
+
+    (output_dir / "smoke_test_report.json").write_text(
+        json.dumps(report, indent=2, ensure_ascii=False),
+        encoding="utf-8",
+    )
 
     return report
