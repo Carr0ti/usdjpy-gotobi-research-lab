@@ -1,9 +1,4 @@
 
-"""Probe Dukascopy daily and hourly BI5 tick-file layouts.
-
-This is a diagnostic only. It does not write to the historical SQLite
-database or mark any market data as backtest eligible.
-"""
 from __future__ import annotations
 
 import argparse
@@ -11,81 +6,131 @@ import hashlib
 import json
 import lzma
 import math
-import statistics
 import struct
 import time
-from datetime import date, datetime, time as dt_time, timedelta, timezone
+from datetime import date, datetime, timedelta, timezone
 from pathlib import Path
+from statistics import median
 from typing import Any
 
 import requests
 
 
 BASE_URL = "https://datafeed.dukascopy.com/datafeed"
-USER_AGENT = "USDJPY-Gotobi-Research-Lab/0.3"
 RECORD = struct.Struct(">IIIff")
 POINT_VALUE = 1000.0
-RETRYABLE_STATUS = {408, 425, 429, 500, 502, 503, 504}
+RETRYABLE_STATUS_CODES = {408, 425, 429, 500, 502, 503, 504}
+RETRY_DELAYS_SECONDS = (5, 15, 30, 45)
+USER_AGENT = (
+    "Mozilla/5.0 (compatible; USDJPY-Gotobi-Research-Lab/1.0; "
+    "+https://github.com/Carr0ti/usdjpy-gotobi-research-lab)"
+)
 
 
-def fetch_file(url: str) -> tuple[bytes, dict[str, Any]]:
-    """Fetch one file with a small bounded retry policy."""
-    headers = {"User-Agent": USER_AGENT}
-    attempts = []
+def utc_iso(value: datetime) -> str:
+    return value.astimezone(timezone.utc).isoformat()
 
-    for attempt in range(1, 3):
+
+def response_body_preview(response: requests.Response | None) -> str | None:
+    if response is None:
+        return None
+
+    content = response.content[:4000]
+    encoding = response.encoding or "utf-8"
+    return content.decode(encoding, errors="replace")
+
+
+def fetch_file(url: str) -> dict[str, Any]:
+    session = requests.Session()
+    session.headers.update(
+        {
+            "User-Agent": USER_AGENT,
+            "Accept": "*/*",
+            "Connection": "close",
+        }
+    )
+
+    attempts: list[dict[str, Any]] = []
+    last_response: requests.Response | None = None
+    last_error: str | None = None
+
+    for attempt_number in range(1, len(RETRY_DELAYS_SECONDS) + 2):
+        started = time.monotonic()
+
         try:
-            response = requests.get(
+            response = session.get(
                 url,
-                headers=headers,
-                timeout=(15, 30),
+                timeout=(20, 45),
+                allow_redirects=True,
+            )
+            elapsed = round(time.monotonic() - started, 3)
+            last_response = response
+
+            attempts.append(
+                {
+                    "attempt": attempt_number,
+                    "status_code": response.status_code,
+                    "elapsed_seconds": elapsed,
+                    "content_length": len(response.content),
+                    "final_url": response.url,
+                    "content_type": response.headers.get("Content-Type"),
+                    "server": response.headers.get("Server"),
+                    "date": response.headers.get("Date"),
+                }
             )
 
-            attempts.append({
-                "attempt": attempt,
-                "http_status": response.status_code,
-                "content_length": len(response.content),
-            })
-
-            if response.status_code in RETRYABLE_STATUS and attempt < 2:
-                time.sleep(3 * attempt)
-                continue
-
-            if response.status_code == 404:
-                return b"", {
-                    "status": "not_found",
+            if response.status_code == 200 and response.content:
+                return {
+                    "status": "downloaded",
+                    "url": url,
+                    "http_status": response.status_code,
+                    "bytes": len(response.content),
+                    "content_type": response.headers.get("Content-Type"),
+                    "response_headers": dict(response.headers),
+                    "body_preview": response_body_preview(response),
                     "attempts": attempts,
+                    "payload": response.content,
                 }
 
-            if response.status_code != 200:
-                return b"", {
-                    "status": "http_error",
-                    "attempts": attempts,
-                    "error": f"HTTP {response.status_code}",
-                }
-
-            if not response.content:
-                return b"", {
-                    "status": "empty",
-                    "attempts": attempts,
-                }
-
-            return response.content, {
-                "status": "downloaded",
-                "attempts": attempts,
-            }
+            if response.status_code not in RETRYABLE_STATUS_CODES:
+                break
 
         except requests.RequestException as exc:
-            attempts.append({
-                "attempt": attempt,
-                "error": f"{type(exc).__name__}: {exc}",
-            })
+            elapsed = round(time.monotonic() - started, 3)
+            last_error = f"{type(exc).__name__}: {exc}"
+            attempts.append(
+                {
+                    "attempt": attempt_number,
+                    "error": last_error,
+                    "elapsed_seconds": elapsed,
+                }
+            )
 
-            if attempt < 2:
-                time.sleep(3 * attempt)
+        if attempt_number <= len(RETRY_DELAYS_SECONDS):
+            time.sleep(RETRY_DELAYS_SECONDS[attempt_number - 1])
 
-    return b"", {
+    if last_response is not None:
+        status_code = last_response.status_code
+        status = (
+            "http_error"
+            if status_code not in RETRYABLE_STATUS_CODES
+            else "retry_exhausted"
+        )
+        return {
+            "status": status,
+            "url": url,
+            "http_status": status_code,
+            "bytes": len(last_response.content),
+            "content_type": last_response.headers.get("Content-Type"),
+            "response_headers": dict(last_response.headers),
+            "body_preview": response_body_preview(last_response),
+            "attempts": attempts,
+        }
+
+    return {
         "status": "request_failed",
+        "url": url,
+        "error": last_error or "Unknown request failure",
         "attempts": attempts,
     }
 
@@ -96,62 +141,71 @@ def inspect_bi5(
     layout: str,
     hour: int | None = None,
 ) -> dict[str, Any]:
-    """Inspect BI5 records without assuming the timestamp unit."""
     result: dict[str, Any] = {
-        "layout_tested": layout,
+        "layout": layout,
         "compressed_bytes": len(payload),
-        "record_size_bytes": RECORD.size,
-        "point_value_tested": POINT_VALUE,
-        "decoder_verified": False,
+        "sha256": hashlib.sha256(payload).hexdigest(),
     }
-
-    if not payload:
-        result["inspection_status"] = "no_payload"
-        return result
 
     try:
         raw = lzma.decompress(payload)
-    except lzma.LZMAError as exc:
-        result["inspection_status"] = "decompression_failed"
-        result["error"] = str(exc)
+    except (lzma.LZMAError, EOFError, ValueError) as exc:
+        result.update(
+            {
+                "decode_status": "lzma_decompression_failed",
+                "decode_error": f"{type(exc).__name__}: {exc}",
+            }
+        )
         return result
 
     result["decompressed_bytes"] = len(raw)
 
-    if len(raw) % RECORD.size:
-        result["inspection_status"] = "invalid_record_length"
-        result["remainder_bytes"] = len(raw) % RECORD.size
-        return result
-
     if not raw:
-        result["inspection_status"] = "empty_decompressed_payload"
+        result["decode_status"] = "empty_decompressed_payload"
         return result
 
-    expected_max_offset = (
-        86_400_000 if layout == "daily" else 3_600_000
-    )
+    if len(raw) % RECORD.size != 0:
+        result.update(
+            {
+                "decode_status": "invalid_record_length",
+                "record_size": RECORD.size,
+                "remainder_bytes": len(raw) % RECORD.size,
+            }
+        )
+        return result
+
+    record_count = len(raw) // RECORD.size
+    result["record_count"] = record_count
 
     offsets: list[int] = []
     bids: list[float] = []
     asks: list[float] = []
-    volumes_valid = True
-    crossed_or_invalid = 0
-    nonmonotonic = 0
-    previous_offset: int | None = None
+    invalid_prices = 0
+    crossed_quotes = 0
+    invalid_volumes = 0
 
-    for position in range(0, len(raw), RECORD.size):
-        offset, ask_raw, bid_raw, ask_volume, bid_volume = RECORD.unpack_from(
-            raw, position
+    for offset in range(0, len(raw), RECORD.size):
+        timestamp_ms, ask_int, bid_int, ask_volume, bid_volume = (
+            RECORD.unpack_from(raw, offset)
         )
 
-        offsets.append(offset)
+        offsets.append(timestamp_ms)
 
-        if previous_offset is not None and offset < previous_offset:
-            nonmonotonic += 1
-        previous_offset = offset
+        ask = ask_int / POINT_VALUE
+        bid = bid_int / POINT_VALUE
 
-        ask = ask_raw / POINT_VALUE
-        bid = bid_raw / POINT_VALUE
+        if (
+            not math.isfinite(ask)
+            or not math.isfinite(bid)
+            or ask <= 0
+            or bid <= 0
+        ):
+            invalid_prices += 1
+        else:
+            asks.append(ask)
+            bids.append(bid)
+            if bid > ask:
+                crossed_quotes += 1
 
         if (
             not math.isfinite(ask_volume)
@@ -159,186 +213,233 @@ def inspect_bi5(
             or ask_volume < 0
             or bid_volume < 0
         ):
-            volumes_valid = False
+            invalid_volumes += 1
 
-        if bid <= 0 or ask <= 0 or ask < bid:
-            crossed_or_invalid += 1
-        else:
-            bids.append(bid)
-            asks.append(ask)
-
-    offset_in_range = all(
-        0 <= offset < expected_max_offset for offset in offsets
-    )
-
-    day_start = datetime.combine(
-        trading_day,
-        dt_time.min,
-        tzinfo=timezone.utc,
-    )
-
-    if layout == "hourly":
-        if hour is None:
-            raise ValueError("hour is required for hourly inspection")
-        period_start = day_start + timedelta(hours=hour)
+    if layout == "daily":
+        max_offset = 86_400_000
+        period_start = datetime(
+            trading_day.year,
+            trading_day.month,
+            trading_day.day,
+            tzinfo=timezone.utc,
+        )
     else:
-        period_start = day_start
+        if hour is None:
+            raise ValueError("hour is required for hourly layout")
+        max_offset = 3_600_000
+        period_start = datetime(
+            trading_day.year,
+            trading_day.month,
+            trading_day.day,
+            hour,
+            tzinfo=timezone.utc,
+        )
 
-    first_timestamp = period_start + timedelta(milliseconds=offsets[0])
-    last_timestamp = period_start + timedelta(milliseconds=offsets[-1])
-
-    median_bid = statistics.median(bids) if bids else None
-    median_ask = statistics.median(asks) if asks else None
-    median_mid = (
-        (median_bid + median_ask) / 2
-        if median_bid is not None and median_ask is not None
-        else None
+    out_of_range_offsets = sum(
+        value < 0 or value >= max_offset for value in offsets
+    )
+    non_monotonic_offsets = sum(
+        current < previous
+        for previous, current in zip(offsets, offsets[1:])
     )
 
-    result.update({
-        "inspection_status": "inspected",
-        "record_count": len(offsets),
-        "first_offset_ms": min(offsets),
-        "last_offset_ms": max(offsets),
-        "expected_max_offset_ms_exclusive": expected_max_offset,
-        "all_offsets_in_expected_range": offset_in_range,
-        "nonmonotonic_offset_count": nonmonotonic,
-        "invalid_or_crossed_price_count": crossed_or_invalid,
-        "volumes_finite_and_nonnegative": volumes_valid,
-        "first_timestamp_utc": first_timestamp.isoformat(),
-        "last_timestamp_utc": last_timestamp.isoformat(),
-        "valid_price_record_count": len(bids),
-        "median_bid": median_bid,
-        "median_ask": median_ask,
-        "median_mid": median_mid,
-        "plausible_usdjpy_price_range": (
-            median_mid is not None and 80 <= median_mid <= 250
-        ),
-    })
+    result.update(
+        {
+            "decode_status": "decoded",
+            "record_size": RECORD.size,
+            "first_offset_ms": offsets[0],
+            "last_offset_ms": offsets[-1],
+            "minimum_offset_ms": min(offsets),
+            "maximum_offset_ms": max(offsets),
+            "out_of_range_offsets": out_of_range_offsets,
+            "non_monotonic_offsets": non_monotonic_offsets,
+            "invalid_prices": invalid_prices,
+            "crossed_quotes": crossed_quotes,
+            "invalid_volumes": invalid_volumes,
+        }
+    )
 
-    result["structurally_plausible"] = bool(
-        len(offsets) > 0
-        and offset_in_range
-        and nonmonotonic == 0
-        and crossed_or_invalid == 0
-        and volumes_valid
-        and result["plausible_usdjpy_price_range"]
+    if bids and asks:
+        midpoints = [
+            (bid + ask) / 2
+            for bid, ask in zip(bids, asks)
+        ]
+        spreads = [
+            ask - bid
+            for bid, ask in zip(bids, asks)
+        ]
+
+        first_timestamp = period_start + timedelta(
+            milliseconds=offsets[0]
+        )
+        last_timestamp = period_start + timedelta(
+            milliseconds=offsets[-1]
+        )
+
+        result.update(
+            {
+                "first_timestamp_utc": utc_iso(first_timestamp),
+                "last_timestamp_utc": utc_iso(last_timestamp),
+                "median_bid": median(bids),
+                "median_ask": median(asks),
+                "median_mid": median(midpoints),
+                "median_spread": median(spreads),
+                "price_range_plausible_usdjpy": (
+                    80 <= median(midpoints) <= 250
+                ),
+            }
+        )
+
+    structurally_valid = (
+        record_count > 0
+        and out_of_range_offsets == 0
+        and invalid_prices == 0
+        and crossed_quotes == 0
+        and invalid_volumes == 0
+    )
+
+    result["structurally_valid"] = structurally_valid
+    result["timestamp_ordered"] = non_monotonic_offsets == 0
+    result["timestamp_layout_plausible"] = (
+        structurally_valid
+        and non_monotonic_offsets == 0
     )
 
     return result
 
 
 def probe_one(
-    name: str,
-    url: str,
-    output_dir: Path,
     trading_day: date,
     layout: str,
+    output_dir: Path,
     hour: int | None = None,
 ) -> dict[str, Any]:
-    """Download and inspect one candidate BI5 file."""
-    payload, fetch_info = fetch_file(url)
+    year = trading_day.year
+    month_zero_based = trading_day.month - 1
+    day_text = f"{trading_day.day:02d}"
 
-    item: dict[str, Any] = {
-        "name": name,
+    if layout == "daily":
+        relative_path = (
+            f"USDJPY/{year}/{month_zero_based:02d}/"
+            f"{day_text}_ticks.bi5"
+        )
+    elif layout == "hourly":
+        if hour is None or not 0 <= hour <= 23:
+            raise ValueError("hour must be between 0 and 23")
+        relative_path = (
+            f"USDJPY/{year}/{month_zero_based:02d}/"
+            f"{day_text}/{hour:02d}h_ticks.bi5"
+        )
+    else:
+        raise ValueError(f"Unsupported layout: {layout}")
+
+    url = f"{BASE_URL}/{relative_path}"
+    fetched = fetch_file(url)
+
+    result: dict[str, Any] = {
+        "layout": layout,
         "url": url,
-        "fetch": fetch_info,
+        "download_status": fetched["status"],
+        "http_status": fetched.get("http_status"),
+        "bytes": fetched.get("bytes", 0),
+        "content_type": fetched.get("content_type"),
+        "response_headers": fetched.get("response_headers"),
+        "body_preview": fetched.get("body_preview"),
+        "error": fetched.get("error"),
+        "attempts": fetched.get("attempts", []),
     }
 
-    if payload:
-        raw_path = output_dir / f"{name}.bi5"
-        raw_path.write_bytes(payload)
+    payload = fetched.get("payload")
+    if payload is None:
+        return result
 
-        item["raw_file"] = str(raw_path)
-        item["sha256"] = hashlib.sha256(payload).hexdigest()
+    output_dir.mkdir(parents=True, exist_ok=True)
+    filename = f"{trading_day.isoformat()}_{layout}"
+    if hour is not None:
+        filename += f"_{hour:02d}h"
+    raw_path = output_dir / f"{filename}.bi5"
+    raw_path.write_bytes(payload)
 
-        item["inspection"] = inspect_bi5(
-            payload,
-            trading_day,
-            layout,
-            hour,
-        )
+    result["saved_file"] = str(raw_path)
+    result["sha256"] = hashlib.sha256(payload).hexdigest()
 
-    return item
+    inspection = inspect_bi5(
+        payload=payload,
+        trading_day=trading_day,
+        layout=layout,
+        hour=hour,
+    )
+    result["inspection"] = inspection
+
+    return result
 
 
-def parse_args() -> argparse.Namespace:
-    parser = argparse.ArgumentParser(description=__doc__)
+def main() -> int:
+    parser = argparse.ArgumentParser(
+        description="Probe Dukascopy daily and hourly BI5 file formats."
+    )
     parser.add_argument(
         "--date",
-        default="2026-11-30",
-        help="UTC date to probe, YYYY-MM-DD",
+        default="2026-11-27",
+        help="UTC trading date in YYYY-MM-DD format",
     )
     parser.add_argument(
         "--hour",
         type=int,
         default=12,
-        help="UTC hour to probe in the hourly layout",
+        help="UTC hour for the hourly file (0-23)",
     )
     parser.add_argument(
         "--output-dir",
         default="data/dukascopy_probe",
-        help="Directory for raw files and JSON report",
     )
-    return parser.parse_args()
+    args = parser.parse_args()
 
-
-def main() -> int:
-    args = parse_args()
     trading_day = date.fromisoformat(args.date)
-
     if not 0 <= args.hour <= 23:
-        raise SystemExit("--hour must be between 0 and 23")
+        parser.error("--hour must be between 0 and 23")
 
     output_dir = Path(args.output_dir)
     output_dir.mkdir(parents=True, exist_ok=True)
 
-    year = trading_day.year
-    month_zero_indexed = trading_day.month - 1
-    day_number = trading_day.day
+    print(f"Probe date: {trading_day.isoformat()} UTC")
+    print(f"Hourly sample: {args.hour:02d}:00 UTC")
+    print("Testing daily and hourly BI5 endpoints independently.")
 
-    daily_url = (
-        f"{BASE_URL}/USDJPY/{year}/"
-        f"{month_zero_indexed:02d}/"
-        f"{day_number:02d}_ticks.bi5"
-    )
-
-    hourly_url = (
-        f"{BASE_URL}/USDJPY/{year}/"
-        f"{month_zero_indexed:02d}/"
-        f"{day_number:02d}/"
-        f"{args.hour:02d}h_ticks.bi5"
-    )
+    results = [
+        probe_one(
+            trading_day=trading_day,
+            layout="daily",
+            output_dir=output_dir,
+        ),
+        probe_one(
+            trading_day=trading_day,
+            layout="hourly",
+            output_dir=output_dir,
+            hour=args.hour,
+        ),
+    ]
 
     report = {
-        "probe_date_utc": trading_day.isoformat(),
-        "hourly_sample": args.hour,
+        "probe_date": trading_day.isoformat(),
+        "probe_hour_utc": args.hour,
         "generated_at_utc": datetime.now(timezone.utc).isoformat(),
-        "purpose": "Dukascopy BI5 format diagnostic only",
-        "backtest_eligible": False,
-        "probes": [],
+        "record_format": ">IIIff",
+        "record_size_bytes": RECORD.size,
+        "price_point_divisor_tested": POINT_VALUE,
+        "results": results,
+        "conclusion": (
+            "At least one endpoint returned downloadable bytes."
+            if any(item["download_status"] == "downloaded" for item in results)
+            else "Neither endpoint returned downloadable BI5 bytes."
+        ),
+        "decoder_verified": False,
+        "warning": (
+            "A successful download is not sufficient to verify the decoder. "
+            "Inspect record structure, timestamp offsets, price scale, and "
+            "market-price plausibility before using data in research."
+        ),
     }
-
-    report["probes"].append(
-        probe_one(
-            "daily_candidate",
-            daily_url,
-            output_dir,
-            trading_day,
-            "daily",
-        )
-    )
-
-    report["probes"].append(
-        probe_one(
-            "hourly_candidate",
-            hourly_url,
-            output_dir,
-            trading_day,
-            "hourly",
-            args.hour,
-        )
-    )
 
     report_path = output_dir / "dukascopy_format_probe.json"
     report_path.write_text(
@@ -346,19 +447,26 @@ def main() -> int:
         encoding="utf-8",
     )
 
-    print(f"Probe date: {trading_day}")
-    for item in report["probes"]:
-        inspection = item.get("inspection", {})
+    for item in results:
         print(
-            f"{item['name']}: "
-            f"{item['fetch']['status']} | "
-            f"bytes={item['fetch'].get('attempts', [{}])[-1].get('content_length', 0)} "
-            f"| records={inspection.get('record_count', 0)} "
-            f"| plausible={inspection.get('structurally_plausible', False)}"
+            f"{item['layout']}: "
+            f"status={item['download_status']}, "
+            f"http={item.get('http_status')}, "
+            f"bytes={item.get('bytes', 0)}"
         )
+        if "inspection" in item:
+            inspection = item["inspection"]
+            print(
+                f"  decode={inspection.get('decode_status')}, "
+                f"records={inspection.get('record_count', 0)}, "
+                f"timestamp_plausible="
+                f"{inspection.get('timestamp_layout_plausible', False)}"
+            )
+        if item.get("body_preview"):
+            print(f"  response preview: {item['body_preview'][:300]}")
 
-    print(f"Report: {report_path}")
-    print("Diagnostic only: no data has been approved for backtesting.")
+    print(f"Report written to: {report_path}")
+    print("This diagnostic does not verify or change the production decoder.")
     return 0
 
 
