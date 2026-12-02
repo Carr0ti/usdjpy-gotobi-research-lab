@@ -1,0 +1,53 @@
+name: Historical FX Session Plan
+
+on:
+  workflow_dispatch:
+    inputs:
+      start_date:
+        description: "First UTC date, inclusive"
+        required: true
+        default: "2003-01-01"
+        type: string
+      end_date:
+        description: "Last UTC date, inclusive"
+        required: true
+        default: "2026-12-31"
+        type: string
+
+permissions:
+  contents: read
+
+concurrency:
+  group: historical-session-plan-${{ github.ref }}
+  cancel-in-progress: false
+
+jobs:
+  plan:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+          cache: pip
+      - name: Install project dependencies
+        run: |
+          python -m pip install --upgrade pip
+          pip install -e ".[dev]"
+      - name: Generate expected FX session dates
+        env:
+          START_DATE: ${{ inputs.start_date }}
+          END_DATE: ${{ inputs.end_date }}
+        run: |
+          python scripts/plan_historical_sessions.py \
+            --start-date "$START_DATE" \
+            --end-date "$END_DATE"
+      - name: Upload session plan
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: historical-fx-session-plan-${{ github.run_id }}
+          path: data/reports/session-plan/
+          if-no-files-found: warn
+          retention-days: 30
