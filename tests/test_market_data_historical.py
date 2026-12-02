@@ -182,6 +182,55 @@ def test_daily_server_failure_does_not_trigger_hourly_fallback(db):
     assert result["tick_count"] == 0
 
 
+def test_request_timeout_is_recorded_without_legacy_fallback(db, monkeypatch):
+    day = date(2026, 11, 27)
+    calls = []
+
+    def fake_request(url):
+        calls.append(url)
+        raise historical.MarketDataError(
+            f"Request failed after retries: {url}. Last error: timed out"
+        )
+
+    monkeypatch.setattr(historical, "_request_with_retries", fake_request)
+
+    result = historical.download_day(
+        db,
+        day,
+        request_delay_seconds=0,
+    )
+
+    source = db.execute(
+        """
+        SELECT status,error,http_status
+        FROM dukascopy_v11_source_files
+        WHERE trading_date=? AND layout='daily'
+        """,
+        (day.isoformat(),),
+    ).fetchone()
+
+    day_row = db.execute(
+        """
+        SELECT status,error
+        FROM dukascopy_v11_days
+        WHERE trading_date=?
+        """,
+        (day.isoformat(),),
+    ).fetchone()
+
+    assert len(calls) == 1
+    assert calls[0].endswith("/27_ticks.bi5")
+    assert result["status"] == "daily_request_failed"
+    assert result["fallback_used"] is False
+    assert result["tick_count"] == 0
+    assert source["status"] == "failed"
+    assert source["http_status"] is None
+    assert "MarketDataError" in source["error"]
+    assert "timed out" in source["error"]
+    assert day_row["status"] == "daily_request_failed"
+    assert "timed out" in day_row["error"]
+
+
 def test_successful_daily_download_is_skipped_when_resuming(db):
     day = date(2026, 11, 27)
     calls = []
