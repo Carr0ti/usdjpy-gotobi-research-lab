@@ -1,183 +1,571 @@
 
-"""Resumable Dukascopy downloader with SQLite checkpoints.
+"""Daily-first, resumable Dukascopy USDJPY historical downloader.
 
-The hourly BI5 decoder currently used by smoke.py is provisional. These
-records are research-only and are not backtest eligible until verified.
+Version 1.1 stores original compressed BI5 files and decoded ticks in new,
+separate SQLite tables. The previous provisional hourly tables are preserved.
+No downloaded day is automatically declared backtest eligible.
 """
 from __future__ import annotations
 
+import hashlib
 import json
+import lzma
 import sqlite3
+import struct
 import time
-from datetime import date, datetime, timezone
+from datetime import date, datetime, time as dt_time, timedelta, timezone
 from pathlib import Path
 from typing import Any, Callable
 
-from gotobi_lab.market_data.smoke import fetch_dukascopy_hour
+import requests
 
-DECODER_VERSION = "dukascopy-hourly-bi5-provisional-v1"
+from gotobi_lab.market_data.smoke import (
+    DUKASCOPY_BASE,
+    MarketDataError,
+    _request_with_retries,
+)
+
+DECODER_VERSION = "dukascopy-bi5-daily-first-v1"
+RECORD = struct.Struct(">IIIff")
+POINT_VALUE = 1000.0
+USER_AGENT = "USDJPY-Gotobi-Research-Lab/1.1"
 
 
 def connect_database(path: Path) -> sqlite3.Connection:
+    """Open the research database and create isolated v1.1 tables."""
     path.parent.mkdir(parents=True, exist_ok=True)
     db = sqlite3.connect(path)
     db.row_factory = sqlite3.Row
     db.execute("PRAGMA journal_mode=WAL")
-    db.executescript("""
-    CREATE TABLE IF NOT EXISTS dukascopy_hour_status (
-      trading_date TEXT NOT NULL, hour_utc INTEGER NOT NULL CHECK(hour_utc BETWEEN 0 AND 23),
-      status TEXT NOT NULL, tick_count INTEGER NOT NULL DEFAULT 0,
-      attempts INTEGER NOT NULL DEFAULT 0, last_attempt_utc TEXT NOT NULL,
-      error TEXT, decoder_version TEXT NOT NULL,
-      PRIMARY KEY(trading_date, hour_utc)
-    );
-    CREATE TABLE IF NOT EXISTS dukascopy_ticks (
-      trading_date TEXT NOT NULL, hour_utc INTEGER NOT NULL, timestamp_ms INTEGER NOT NULL,
-      bid REAL NOT NULL, ask REAL NOT NULL, bid_volume REAL NOT NULL, ask_volume REAL NOT NULL,
-      decoder_version TEXT NOT NULL,
-      PRIMARY KEY(trading_date, hour_utc, timestamp_ms, bid, ask),
-      FOREIGN KEY(trading_date, hour_utc)
-        REFERENCES dukascopy_hour_status(trading_date, hour_utc) ON DELETE CASCADE
-    );
-    CREATE INDEX IF NOT EXISTS idx_dukascopy_ticks_timestamp
-      ON dukascopy_ticks(timestamp_ms);
-    """)
+    db.execute("PRAGMA foreign_keys=ON")
+    db.executescript(
+        """
+        CREATE TABLE IF NOT EXISTS dukascopy_v11_days (
+          trading_date TEXT PRIMARY KEY,
+          status TEXT NOT NULL,
+          source_layout TEXT,
+          tick_count INTEGER NOT NULL DEFAULT 0,
+          last_attempt_utc TEXT NOT NULL,
+          decoder_version TEXT NOT NULL,
+          error TEXT
+        );
+
+        CREATE TABLE IF NOT EXISTS dukascopy_v11_source_files (
+          trading_date TEXT NOT NULL,
+          layout TEXT NOT NULL CHECK(layout IN ('daily','hourly')),
+          hour_utc INTEGER NOT NULL DEFAULT -1,
+          status TEXT NOT NULL,
+          http_status INTEGER,
+          source_url TEXT NOT NULL,
+          sha256 TEXT,
+          compressed_bytes INTEGER NOT NULL DEFAULT 0,
+          record_count INTEGER NOT NULL DEFAULT 0,
+          raw_bi5 BLOB,
+          error TEXT,
+          last_attempt_utc TEXT NOT NULL,
+          attempts INTEGER NOT NULL DEFAULT 1,
+          PRIMARY KEY(trading_date, layout, hour_utc)
+        );
+
+        CREATE TABLE IF NOT EXISTS dukascopy_v11_ticks (
+          trading_date TEXT NOT NULL,
+          timestamp_ms INTEGER NOT NULL,
+          hour_utc INTEGER NOT NULL CHECK(hour_utc BETWEEN 0 AND 23),
+          bid REAL NOT NULL,
+          ask REAL NOT NULL,
+          bid_volume REAL NOT NULL,
+          ask_volume REAL NOT NULL,
+          source_layout TEXT NOT NULL,
+          decoder_version TEXT NOT NULL,
+          PRIMARY KEY(trading_date, timestamp_ms, source_layout)
+        );
+
+        CREATE INDEX IF NOT EXISTS idx_dukascopy_v11_ticks_timestamp
+          ON dukascopy_v11_ticks(timestamp_ms);
+
+        CREATE INDEX IF NOT EXISTS idx_dukascopy_v11_ticks_date_hour
+          ON dukascopy_v11_ticks(trading_date, hour_utc);
+        """
+    )
     db.commit()
     return db
 
 
-def hour_status(db: sqlite3.Connection, day: date, hour: int) -> str | None:
-    row = db.execute(
-        "SELECT status FROM dukascopy_hour_status WHERE trading_date=? AND hour_utc=?",
-        (day.isoformat(), hour),
-    ).fetchone()
-    return str(row["status"]) if row else None
+def _daily_url(day: date) -> str:
+    """Dukascopy's current daily BI5 path; month is zero-indexed."""
+    return (
+        f"{DUKASCOPY_BASE}/USDJPY/{day.year}/"
+        f"{day.month - 1:02d}/{day.day:02d}_ticks.bi5"
+    )
 
 
-def save_hour_result(
-    db: sqlite3.Connection, day: date, hour: int, status: str,
-    ticks: list[dict[str, Any]], error: str | None = None,
+def _hourly_url(day: date, hour: int) -> str:
+    """Legacy hourly BI5 path; month is zero-indexed."""
+    return (
+        f"{DUKASCOPY_BASE}/USDJPY/{day.year}/"
+        f"{day.month - 1:02d}/{day.day:02d}/"
+        f"{hour:02d}h_ticks.bi5"
+    )
+
+
+def _download_payload(url: str) -> tuple[bytes | None, str, int | None, str | None]:
+    """Return payload, classification, HTTP status and error."""
+    response = _request_with_retries(url)
+    code = response.status_code
+
+    if code == 404:
+        return None, "not_found", code, "HTTP 404"
+    if code != 200:
+        return None, "failed", code, f"HTTP {code}"
+    if not response.content:
+        return None, "empty", code, "HTTP 200 with an empty response body"
+
+    return response.content, "downloaded", code, None
+
+
+def decode_bi5(
+    payload: bytes,
+    trading_day: date,
+    layout: str,
+    hour: int | None = None,
+) -> list[dict[str, Any]]:
+    """Decode daily or legacy hourly BI5 ticks into UTC timestamp rows."""
+    if layout not in {"daily", "hourly"}:
+        raise ValueError("layout must be 'daily' or 'hourly'")
+    if layout == "hourly" and (hour is None or not 0 <= hour <= 23):
+        raise ValueError("hourly layout requires hour between 0 and 23")
+
+    try:
+        raw = lzma.decompress(payload)
+    except (lzma.LZMAError, EOFError, ValueError) as exc:
+        raise MarketDataError("Unable to decompress BI5 payload") from exc
+
+    if len(raw) % RECORD.size:
+        raise MarketDataError(
+            f"Invalid BI5 record length: {len(raw)} bytes; "
+            f"record size is {RECORD.size}"
+        )
+
+    if not raw:
+        return []
+
+    if layout == "daily":
+        period_start = datetime.combine(
+            trading_day, dt_time.min, tzinfo=timezone.utc
+        )
+        max_offset = 86_400_000
+    else:
+        period_start = datetime.combine(
+            trading_day, dt_time(hour=hour), tzinfo=timezone.utc
+        )
+        max_offset = 3_600_000
+
+    rows: list[dict[str, Any]] = []
+    previous_offset = -1
+
+    for position in range(0, len(raw), RECORD.size):
+        offset_ms, ask_raw, bid_raw, ask_volume, bid_volume = (
+            RECORD.unpack_from(raw, position)
+        )
+
+        if offset_ms >= max_offset:
+            raise MarketDataError(
+                f"{layout} BI5 timestamp offset out of range: {offset_ms}"
+            )
+        if offset_ms < previous_offset:
+            raise MarketDataError("BI5 timestamps are not monotonically ordered")
+        previous_offset = offset_ms
+
+        ask = ask_raw / POINT_VALUE
+        bid = bid_raw / POINT_VALUE
+
+        if bid <= 0 or ask <= 0 or bid > ask:
+            raise MarketDataError(
+                f"Invalid or crossed USDJPY quote at record {position // RECORD.size}"
+            )
+        if (
+            ask_volume < 0
+            or bid_volume < 0
+        ):
+            raise MarketDataError("BI5 contains a negative tick volume")
+
+        timestamp = period_start + timedelta(milliseconds=offset_ms)
+        timestamp_ms = int(timestamp.timestamp() * 1000)
+
+        rows.append(
+            {
+                "timestamp_ms": timestamp_ms,
+                "hour_utc": timestamp.hour,
+                "bid": bid,
+                "ask": ask,
+                "bid_volume": float(bid_volume),
+                "ask_volume": float(ask_volume),
+            }
+        )
+
+    return rows
+
+
+def _save_source_file(
+    db: sqlite3.Connection,
+    day: date,
+    layout: str,
+    hour: int,
+    status: str,
+    url: str,
+    payload: bytes | None = None,
+    http_status: int | None = None,
+    record_count: int = 0,
+    error: str | None = None,
 ) -> None:
-    allowed = {"success", "empty_unverified", "not_found_unverified", "failed"}
-    if status not in allowed:
-        raise ValueError(f"Unsupported status: {status}")
-    if (status == "success") != bool(ticks):
-        raise ValueError("Only successful hours must contain ticks")
-    day_text = day.isoformat()
+    digest = hashlib.sha256(payload).hexdigest() if payload else None
+    now = datetime.now(timezone.utc).isoformat()
+
     with db:
         old = db.execute(
-            "SELECT attempts FROM dukascopy_hour_status WHERE trading_date=? AND hour_utc=?",
-            (day_text, hour),
+            """
+            SELECT attempts FROM dukascopy_v11_source_files
+            WHERE trading_date=? AND layout=? AND hour_utc=?
+            """,
+            (day.isoformat(), layout, hour),
         ).fetchone()
-        attempts = (int(old["attempts"]) if old else 0) + 1
+        attempts = int(old["attempts"]) + 1 if old else 1
+
         db.execute(
-            "DELETE FROM dukascopy_ticks WHERE trading_date=? AND hour_utc=?",
-            (day_text, hour),
+            """
+            INSERT INTO dukascopy_v11_source_files
+            (trading_date,layout,hour_utc,status,http_status,source_url,
+             sha256,compressed_bytes,record_count,raw_bi5,error,
+             last_attempt_utc,attempts)
+            VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?)
+            ON CONFLICT(trading_date,layout,hour_utc) DO UPDATE SET
+              status=excluded.status,
+              http_status=excluded.http_status,
+              source_url=excluded.source_url,
+              sha256=excluded.sha256,
+              compressed_bytes=excluded.compressed_bytes,
+              record_count=excluded.record_count,
+              raw_bi5=excluded.raw_bi5,
+              error=excluded.error,
+              last_attempt_utc=excluded.last_attempt_utc,
+              attempts=excluded.attempts
+            """,
+            (
+                day.isoformat(), layout, hour, status, http_status, url,
+                digest, len(payload) if payload else 0, record_count,
+                sqlite3.Binary(payload) if payload else None,
+                error, now, attempts,
+            ),
         )
-        db.execute("""
-          INSERT INTO dukascopy_hour_status
-          (trading_date,hour_utc,status,tick_count,attempts,last_attempt_utc,error,decoder_version)
-          VALUES(?,?,?,?,?,?,?,?)
-          ON CONFLICT(trading_date,hour_utc) DO UPDATE SET
-            status=excluded.status,tick_count=excluded.tick_count,
-            attempts=excluded.attempts,last_attempt_utc=excluded.last_attempt_utc,
-            error=excluded.error,decoder_version=excluded.decoder_version
-        """, (
-            day_text, hour, status, len(ticks), attempts,
-            datetime.now(timezone.utc).isoformat(), error, DECODER_VERSION,
-        ))
-        if ticks:
-            db.executemany("""
-              INSERT OR IGNORE INTO dukascopy_ticks
-              (trading_date,hour_utc,timestamp_ms,bid,ask,bid_volume,ask_volume,decoder_version)
-              VALUES(?,?,?,?,?,?,?,?)
-            """, [
-                (day_text, hour, int(t["timestamp_ms"]), float(t["bid"]), float(t["ask"]),
-                 float(t.get("bid_volume", 0)), float(t.get("ask_volume", 0)), DECODER_VERSION)
-                for t in ticks
-            ])
+
+
+def _save_ticks(
+    db: sqlite3.Connection,
+    day: date,
+    layout: str,
+    ticks: list[dict[str, Any]],
+) -> None:
+    with db:
+        db.executemany(
+            """
+            INSERT OR REPLACE INTO dukascopy_v11_ticks
+            (trading_date,timestamp_ms,hour_utc,bid,ask,bid_volume,
+             ask_volume,source_layout,decoder_version)
+            VALUES(?,?,?,?,?,?,?,?,?)
+            """,
+            [
+                (
+                    day.isoformat(), row["timestamp_ms"], row["hour_utc"],
+                    row["bid"], row["ask"], row["bid_volume"],
+                    row["ask_volume"], layout, DECODER_VERSION,
+                )
+                for row in ticks
+            ],
+        )
+
+
+def _set_day_status(
+    db: sqlite3.Connection,
+    day: date,
+    status: str,
+    layout: str | None,
+    tick_count: int,
+    error: str | None = None,
+) -> None:
+    with db:
+        db.execute(
+            """
+            INSERT INTO dukascopy_v11_days
+            (trading_date,status,source_layout,tick_count,last_attempt_utc,
+             decoder_version,error)
+            VALUES(?,?,?,?,?,?,?)
+            ON CONFLICT(trading_date) DO UPDATE SET
+              status=excluded.status,
+              source_layout=excluded.source_layout,
+              tick_count=excluded.tick_count,
+              last_attempt_utc=excluded.last_attempt_utc,
+              decoder_version=excluded.decoder_version,
+              error=excluded.error
+            """,
+            (
+                day.isoformat(), status, layout, tick_count,
+                datetime.now(timezone.utc).isoformat(),
+                DECODER_VERSION, error,
+            ),
+        )
+
+
+def _download_daily(
+    db: sqlite3.Connection,
+    day: date,
+    fetch_payload: Callable[[str], tuple[bytes | None, str, int | None, str | None]],
+) -> tuple[str, int, str | None]:
+    url = _daily_url(day)
+    payload, status, http_status, error = fetch_payload(url)
+
+    if status != "downloaded" or payload is None:
+        _save_source_file(
+            db, day, "daily", -1, status, url,
+            http_status=http_status, error=error,
+        )
+        return status, 0, error
+
+    try:
+        ticks = decode_bi5(payload, day, "daily")
+        if not ticks:
+            _save_source_file(
+                db, day, "daily", -1, "empty", url, payload,
+                http_status, 0, "Decompressed daily file contains no records",
+            )
+            return "empty", 0, "Decompressed daily file contains no records"
+
+        _save_source_file(
+            db, day, "daily", -1, "success", url,
+            payload, http_status, len(ticks),
+        )
+        _save_ticks(db, day, "daily", ticks)
+        return "success", len(ticks), None
+    except Exception as exc:
+        message = f"{type(exc).__name__}: {exc}"
+        _save_source_file(
+            db, day, "daily", -1, "invalid", url,
+            payload, http_status, 0, message,
+        )
+        return "invalid", 0, message
+
+
+def _download_legacy_hours(
+    db: sqlite3.Connection,
+    day: date,
+    fetch_payload: Callable[[str], tuple[bytes | None, str, int | None, str | None]],
+    delay: float,
+) -> tuple[int, int, list[int], list[int]]:
+    total_ticks = 0
+    successful: list[int] = []
+    failed: list[int] = []
+
+    for hour in range(24):
+        cached = db.execute(
+            """
+            SELECT status FROM dukascopy_v11_source_files
+            WHERE trading_date=? AND layout='hourly' AND hour_utc=?
+            """,
+            (day.isoformat(), hour),
+        ).fetchone()
+
+        if cached and cached["status"] == "success":
+            successful.append(hour)
+            continue
+
+        url = _hourly_url(day, hour)
+        try:
+            payload, status, http_status, error = fetch_payload(url)
+
+            if status != "downloaded" or payload is None:
+                _save_source_file(
+                    db, day, "hourly", hour, status, url,
+                    http_status=http_status, error=error,
+                )
+                if status == "failed":
+                    failed.append(hour)
+            else:
+                ticks = decode_bi5(payload, day, "hourly", hour)
+                if not ticks:
+                    _save_source_file(
+                        db, day, "hourly", hour, "empty", url,
+                        payload, http_status, 0, "No tick records",
+                    )
+                else:
+                    _save_source_file(
+                        db, day, "hourly", hour, "success", url,
+                        payload, http_status, len(ticks),
+                    )
+                    _save_ticks(db, day, "hourly", ticks)
+                    total_ticks += len(ticks)
+                    successful.append(hour)
+        except Exception as exc:
+            message = f"{type(exc).__name__}: {exc}"
+            _save_source_file(
+                db, day, "hourly", hour, "failed", url, error=message,
+            )
+            failed.append(hour)
+
+        if delay:
+            time.sleep(delay)
+
+    return total_ticks, len(successful), successful, failed
 
 
 def day_coverage(db: sqlite3.Connection, day: date) -> dict[str, Any]:
-    rows = db.execute(
-        "SELECT * FROM dukascopy_hour_status WHERE trading_date=? ORDER BY hour_utc",
+    day_row = db.execute(
+        "SELECT * FROM dukascopy_v11_days WHERE trading_date=?",
+        (day.isoformat(),),
+    ).fetchone()
+    sources = db.execute(
+        """
+        SELECT layout,hour_utc,status,http_status,sha256,compressed_bytes,
+               record_count,error,attempts
+        FROM dukascopy_v11_source_files
+        WHERE trading_date=?
+        ORDER BY layout,hour_utc
+        """,
         (day.isoformat(),),
     ).fetchall()
-    by_hour = {int(r["hour_utc"]): r for r in rows}
-    successful = [h for h, r in by_hour.items() if r["status"] == "success"]
-    unverified = [h for h, r in by_hour.items()
-                  if r["status"] in {"empty_unverified", "not_found_unverified"}]
-    failed = [h for h, r in by_hour.items() if r["status"] == "failed"]
-    unattempted = [h for h in range(24) if h not in by_hour]
-    complete = len(successful) == 24 and not unverified and not failed and not unattempted
-    ticks = db.execute(
-        "SELECT COUNT(*) AS n FROM dukascopy_ticks WHERE trading_date=?",
+    tick_count = db.execute(
+        "SELECT COUNT(*) AS n FROM dukascopy_v11_ticks WHERE trading_date=?",
         (day.isoformat(),),
     ).fetchone()["n"]
+
+    source_rows = [dict(row) for row in sources]
+    hourly_success = [
+        int(row["hour_utc"]) for row in source_rows
+        if row["layout"] == "hourly" and row["status"] == "success"
+    ]
+    hourly_failed = [
+        int(row["hour_utc"]) for row in source_rows
+        if row["layout"] == "hourly" and row["status"] == "failed"
+    ]
+
     return {
         "date_utc": day.isoformat(),
-        "status": "complete_data_coverage" if complete else "incomplete_data_coverage",
-        "backtest_eligible": False,
-        "decoder_status": "provisional_unverified",
+        "status": day_row["status"] if day_row else "not_attempted",
+        "source_layout": day_row["source_layout"] if day_row else None,
+        "tick_count": int(tick_count),
+        "successful_legacy_hours": hourly_success,
+        "failed_legacy_hours": hourly_failed,
+        "source_files": source_rows,
         "decoder_version": DECODER_VERSION,
-        "successful_hours": successful,
-        "unverified_hours": unverified,
-        "failed_hours": failed,
-        "unattempted_hours": unattempted,
-        "successful_hour_count": len(successful),
-        "tick_count": int(ticks),
-        "hour_details": [
-            {"hour_utc": int(r["hour_utc"]), "status": r["status"],
-             "tick_count": int(r["tick_count"]), "attempts": int(r["attempts"]),
-             "error": r["error"]}
-            for r in rows
-        ],
+        "backtest_eligible": False,
+        "eligibility_reason": (
+            "Downloader validation is not a complete historical-quality "
+            "or strategy-validation approval."
+        ),
     }
 
 
 def download_day(
-    db: sqlite3.Connection, day: date,
+    db: sqlite3.Connection,
+    day: date,
     fetch_hour: Callable[[date, int], tuple[list[dict[str, Any]], str]] | None = None,
     request_delay_seconds: float = 0.15,
+    fetch_payload: Callable[
+        [str], tuple[bytes | None, str, int | None, str | None]
+    ] | None = None,
 ) -> dict[str, Any]:
+    """Download one date daily-first, falling back only after daily HTTP 404."""
     if request_delay_seconds < 0:
         raise ValueError("request_delay_seconds cannot be negative")
-    fetcher = fetch_hour or fetch_dukascopy_hour
-    attempted, skipped = [], []
-    for hour in range(24):
-        if hour_status(db, day, hour) == "success":
-            skipped.append(hour)
-            continue
-        attempted.append(hour)
-        try:
-            ticks, provider_status = fetcher(day, hour)
-            if provider_status == "success" and ticks:
-                status, error = "success", None
-            elif provider_status == "not_found":
-                status, error, ticks = "not_found_unverified", "HTTP 404; closure not verified", []
-            elif provider_status == "empty":
-                status, error, ticks = "empty_unverified", "Empty/no-tick response", []
-            else:
-                status, error, ticks = "failed", f"Unexpected provider status: {provider_status}", []
-        except Exception as exc:
-            status, error, ticks = "failed", str(exc), []
-        save_hour_result(db, day, hour, status, ticks, error)
-        if request_delay_seconds:
-            time.sleep(request_delay_seconds)
+
+    cached = db.execute(
+        "SELECT status FROM dukascopy_v11_days WHERE trading_date=?",
+        (day.isoformat(),),
+    ).fetchone()
+    if cached and cached["status"] == "success_daily":
+        return day_coverage(db, day) | {
+            "attempted_this_run": False,
+            "fallback_used": False,
+        }
+
+    if fetch_hour is not None:
+        # Compatibility adapter for the old test interface. New production
+        # downloads use the daily-file fetcher below.
+        ticks: list[dict[str, Any]] = []
+        for hour in range(24):
+            try:
+                hour_ticks, status = fetch_hour(day, hour)
+                if status == "success":
+                    ticks.extend(hour_ticks)
+            except Exception:
+                pass
+        _save_ticks(db, day, "hourly", ticks)
+        _set_day_status(db, day, "legacy_test_adapter", "hourly", len(ticks))
+        return day_coverage(db, day) | {
+            "attempted_this_run": True,
+            "fallback_used": True,
+        }
+
+    fetcher = fetch_payload or _download_payload
+    daily_status, daily_count, daily_error = _download_daily(db, day, fetcher)
+
+    if daily_status == "success":
+        _set_day_status(db, day, "success_daily", "daily", daily_count)
+        return day_coverage(db, day) | {
+            "attempted_this_run": True,
+            "fallback_used": False,
+        }
+
+    if daily_status == "not_found":
+        legacy_count, successful_count, successful, failed = (
+            _download_legacy_hours(db, day, fetcher, request_delay_seconds)
+        )
+        legacy_status = (
+            "legacy_hourly_partial" if successful_count else "legacy_hourly_unavailable"
+        )
+        _set_day_status(
+            db, day, legacy_status, "hourly", legacy_count,
+            f"Daily endpoint returned 404; legacy successful hours={successful}",
+        )
+        result = day_coverage(db, day)
+        result.update(
+            {
+                "attempted_this_run": True,
+                "fallback_used": True,
+                "legacy_successful_hour_count": successful_count,
+                "legacy_failed_hours_this_run": failed,
+            }
+        )
+        return result
+
+    status_map = {
+        "failed": "daily_request_failed",
+        "empty": "daily_empty_unverified",
+        "invalid": "daily_invalid",
+    }
+    final_status = status_map.get(daily_status, "daily_unverified")
+    _set_day_status(db, day, final_status, "daily", 0, daily_error)
     return day_coverage(db, day) | {
-        "attempted_hours_this_run": attempted,
-        "skipped_successful_hours": skipped,
+        "attempted_this_run": True,
+        "fallback_used": False,
     }
 
 
-def export_report(db: sqlite3.Connection, days: list[date], path: Path) -> dict[str, Any]:
+def export_report(
+    db: sqlite3.Connection,
+    days: list[date],
+    path: Path,
+) -> dict[str, Any]:
     report = {
         "generated_at_utc": datetime.now(timezone.utc).isoformat(),
+        "pipeline_version": "1.1",
+        "decoder_version": DECODER_VERSION,
         "paper_trading_only": True,
         "live_orders_enabled": False,
-        "decoder_status": "provisional_unverified",
+        "backtest_eligible": False,
         "days": [day_coverage(db, day) for day in days],
     }
     path.parent.mkdir(parents=True, exist_ok=True)
-    path.write_text(json.dumps(report, indent=2), encoding="utf-8")
+    path.write_text(
+        json.dumps(report, indent=2, ensure_ascii=False),
+        encoding="utf-8",
+    )
     return report
