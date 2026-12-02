@@ -109,8 +109,30 @@ def _hourly_url(day: date, hour: int) -> str:
 
 
 def _download_payload(url: str) -> tuple[bytes | None, str, int | None, str | None]:
-    """Return payload, classification, HTTP status and error."""
-    response = _request_with_retries(url)
+    """Return payload, classification, HTTP status and error.
+
+    Network failures are returned as a failed result instead of escaping the
+    downloader. This allows the day report and SQLite failure record to be
+    written. A network failure is NOT treated as a 404 and never triggers
+    legacy hourly fallback.
+    """
+    try:
+        response = _request_with_retries(url)
+    except MarketDataError as exc:
+        return (
+            None,
+            "failed",
+            None,
+            f"{type(exc).__name__}: {exc}",
+        )
+    except requests.RequestException as exc:
+        return (
+            None,
+            "failed",
+            None,
+            f"{type(exc).__name__}: {exc}",
+        )
+
     code = response.status_code
 
     if code == 404:
@@ -183,10 +205,7 @@ def decode_bi5(
             raise MarketDataError(
                 f"Invalid or crossed USDJPY quote at record {position // RECORD.size}"
             )
-        if (
-            ask_volume < 0
-            or bid_volume < 0
-        ):
+        if ask_volume < 0 or bid_volume < 0:
             raise MarketDataError("BI5 contains a negative tick volume")
 
         timestamp = period_start + timedelta(milliseconds=offset_ms)
