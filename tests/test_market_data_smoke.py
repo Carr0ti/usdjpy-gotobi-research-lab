@@ -107,7 +107,7 @@ def test_fetch_dukascopy_day_preserves_successful_hours(monkeypatch):
 
     result = smoke.fetch_dukascopy_day(date(2026, 11, 30))
 
-    assert len(result["ticks"]) == 23
+    assert len(result["ticks"]) == 22
     assert result["failed_hours"] == [3]
     assert result["missing_or_empty_hours"] == [4]
-    assert result["successful_hours"] == 23
+    assert result["successful_hours"] == 22
