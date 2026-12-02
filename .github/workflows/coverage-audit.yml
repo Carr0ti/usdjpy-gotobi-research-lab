@@ -1,0 +1,76 @@
+name: Historical Coverage Audit
+
+on:
+  workflow_dispatch:
+    inputs:
+      start_date:
+        description: "First UTC date, inclusive"
+        required: true
+        default: "2003-01-01"
+        type: string
+      end_date:
+        description: "Last UTC date, inclusive"
+        required: true
+        default: "2026-12-31"
+        type: string
+
+permissions:
+  contents: read
+
+concurrency:
+  group: historical-coverage-audit-${{ github.ref }}
+  cancel-in-progress: false
+
+jobs:
+  audit:
+    name: Audit historical database coverage
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - name: Check out repository
+        uses: actions/checkout@v4
+
+      - name: Set up Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+          cache: pip
+
+      - name: Install project and dependencies
+        run: |
+          python -m pip install --upgrade pip
+          pip install -e ".[market-data,dev]"
+
+      - name: Restore historical SQLite database
+        uses: actions/cache/restore@v4
+        with:
+          path: data/raw/
+          key: historical-db-${{ github.ref_name }}-${{ github.run_id }}
+          restore-keys: |
+            historical-db-${{ github.ref_name }}-
+
+      - name: Verify database checkpoint exists
+        run: |
+          if [ ! -f data/raw/historical_market_data.sqlite3 ]; then
+            echo "No cached historical database found for this branch. Run Historical Market Data first."
+            exit 1
+          fi
+          ls -lh data/raw/historical_market_data.sqlite3
+
+      - name: Run read-only coverage audit
+        env:
+          START_DATE: ${{ inputs.start_date }}
+          END_DATE: ${{ inputs.end_date }}
+        run: |
+          python scripts/audit_historical_coverage.py \
+            --start-date "$START_DATE" \
+            --end-date "$END_DATE"
+
+      - name: Upload coverage reports
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: historical-coverage-audit-${{ github.run_id }}
+          path: data/reports/coverage-audit/
+          if-no-files-found: warn
+          retention-days: 30
