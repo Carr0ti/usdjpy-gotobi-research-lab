@@ -1,18 +1,17 @@
-
-name: Dukascopy Format Probe
+name: Dukascopy Format Compatibility Probe
 
 on:
   workflow_dispatch:
     inputs:
-      test_date:
-        description: "UTC trading date (YYYY-MM-DD)"
+      dates:
+        description: "Comma-separated UTC dates across historical eras"
         required: true
-        default: "2026-11-27"
+        default: "2003-01-06,2008-01-07,2013-01-07,2018-01-08,2023-01-09,2026-11-27"
         type: string
-      test_hour:
-        description: "UTC hour for hourly-file sample (0-23)"
+      request_delay:
+        description: "Delay between requests in seconds"
         required: true
-        default: "12"
+        default: "0.2"
         type: string
 
 permissions:
@@ -24,38 +23,31 @@ concurrency:
 
 jobs:
   probe:
-    name: Inspect daily and hourly BI5 files
     runs-on: ubuntu-latest
-    timeout-minutes: 20
-
+    timeout-minutes: 30
     steps:
-      - name: Check out repository
-        uses: actions/checkout@v4
-
-      - name: Set up Python
-        uses: actions/setup-python@v5
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
         with:
           python-version: "3.11"
-
-      - name: Install requests
+          cache: pip
+      - name: Install dependencies
         run: |
           python -m pip install --upgrade pip
-          pip install "requests>=2.31,<3.0"
-
-      - name: Run Dukascopy format probe
+          pip install -e ".[market-data,dev]"
+      - name: Run cross-era BI5 probe
         env:
-          TEST_DATE: ${{ inputs.test_date }}
-          TEST_HOUR: ${{ inputs.test_hour }}
+          PROBE_DATES: ${{ inputs.dates }}
+          REQUEST_DELAY: ${{ inputs.request_delay }}
         run: |
-          python scripts/probe_dukascopy_format.py \
-            --date "$TEST_DATE" \
-            --hour "$TEST_HOUR"
-
-      - name: Upload raw BI5 files and diagnostics
+          python scripts/probe_dukascopy_formats.py \
+            --dates "$PROBE_DATES" \
+            --delay "$REQUEST_DELAY"
+      - name: Upload probe report
         if: always()
         uses: actions/upload-artifact@v4
         with:
           name: dukascopy-format-probe-${{ github.run_id }}
-          path: data/dukascopy_probe/
+          path: data/reports/dukascopy_format_probe.json
           if-no-files-found: warn
           retention-days: 30
