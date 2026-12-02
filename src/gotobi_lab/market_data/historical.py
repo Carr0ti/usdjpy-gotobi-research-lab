@@ -1,8 +1,14 @@
 
 """Daily-first, resumable Dukascopy USDJPY historical downloader.
 
-Version 1.1 stores original compressed BI5 files and decoded ticks in new,
-separate SQLite tables. The previous provisional hourly tables are preserved.
+Pipeline v1.2:
+- Reuses confirmed daily 404 responses.
+- Reuses successful, empty and not-found legacy hourly results.
+- Retries failed requests on later runs.
+- Preserves original compressed BI5 files and SHA-256 hashes.
+- Reports accumulated tick counts rather than only newly downloaded ticks.
+
+Existing v1.1 SQLite tables are deliberately retained for compatibility.
 No downloaded day is automatically declared backtest eligible.
 """
 from __future__ import annotations
@@ -25,14 +31,19 @@ from gotobi_lab.market_data.smoke import (
     _request_with_retries,
 )
 
+PIPELINE_VERSION = "1.2"
 DECODER_VERSION = "dukascopy-bi5-daily-first-v1"
 RECORD = struct.Struct(">IIIff")
 POINT_VALUE = 1000.0
-USER_AGENT = "USDJPY-Gotobi-Research-Lab/1.1"
+USER_AGENT = "USDJPY-Gotobi-Research-Lab/1.2"
+
+FetchPayload = Callable[
+    [str], tuple[bytes | None, str, int | None, str | None]
+]
 
 
 def connect_database(path: Path) -> sqlite3.Connection:
-    """Open the research database and create isolated v1.1 tables."""
+    """Open the research database and create compatible v1.1 tables."""
     path.parent.mkdir(parents=True, exist_ok=True)
     db = sqlite3.connect(path)
     db.row_factory = sqlite3.Row
@@ -92,7 +103,7 @@ def connect_database(path: Path) -> sqlite3.Connection:
 
 
 def _daily_url(day: date) -> str:
-    """Dukascopy's current daily BI5 path; month is zero-indexed."""
+    """Dukascopy daily BI5 path; month is zero-indexed."""
     return (
         f"{DUKASCOPY_BASE}/USDJPY/{day.year}/"
         f"{day.month - 1:02d}/{day.day:02d}_ticks.bi5"
@@ -109,39 +120,21 @@ def _hourly_url(day: date, hour: int) -> str:
 
 
 def _download_payload(url: str) -> tuple[bytes | None, str, int | None, str | None]:
-    """Return payload, classification, HTTP status and error.
-
-    Network failures are returned as a failed result instead of escaping the
-    downloader. This allows the day report and SQLite failure record to be
-    written. A network failure is NOT treated as a 404 and never triggers
-    legacy hourly fallback.
-    """
+    """Fetch one BI5 file without confusing network errors with HTTP 404."""
     try:
         response = _request_with_retries(url)
     except MarketDataError as exc:
-        return (
-            None,
-            "failed",
-            None,
-            f"{type(exc).__name__}: {exc}",
-        )
+        return None, "failed", None, f"{type(exc).__name__}: {exc}"
     except requests.RequestException as exc:
-        return (
-            None,
-            "failed",
-            None,
-            f"{type(exc).__name__}: {exc}",
-        )
+        return None, "failed", None, f"{type(exc).__name__}: {exc}"
 
     code = response.status_code
-
     if code == 404:
         return None, "not_found", code, "HTTP 404"
     if code != 200:
         return None, "failed", code, f"HTTP {code}"
     if not response.content:
         return None, "empty", code, "HTTP 200 with an empty response body"
-
     return response.content, "downloaded", code, None
 
 
@@ -167,7 +160,6 @@ def decode_bi5(
             f"Invalid BI5 record length: {len(raw)} bytes; "
             f"record size is {RECORD.size}"
         )
-
     if not raw:
         return []
 
@@ -203,17 +195,16 @@ def decode_bi5(
 
         if bid <= 0 or ask <= 0 or bid > ask:
             raise MarketDataError(
-                f"Invalid or crossed USDJPY quote at record {position // RECORD.size}"
+                f"Invalid or crossed USDJPY quote at record "
+                f"{position // RECORD.size}"
             )
         if ask_volume < 0 or bid_volume < 0:
             raise MarketDataError("BI5 contains a negative tick volume")
 
         timestamp = period_start + timedelta(milliseconds=offset_ms)
-        timestamp_ms = int(timestamp.timestamp() * 1000)
-
         rows.append(
             {
-                "timestamp_ms": timestamp_ms,
+                "timestamp_ms": int(timestamp.timestamp() * 1000),
                 "hour_utc": timestamp.hour,
                 "bid": bid,
                 "ask": ask,
@@ -303,6 +294,17 @@ def _save_ticks(
         )
 
 
+def _total_day_ticks(db: sqlite3.Connection, day: date) -> int:
+    row = db.execute(
+        """
+        SELECT COUNT(*) AS n FROM dukascopy_v11_ticks
+        WHERE trading_date=?
+        """,
+        (day.isoformat(),),
+    ).fetchone()
+    return int(row["n"])
+
+
 def _set_day_status(
     db: sqlite3.Connection,
     day: date,
@@ -337,7 +339,7 @@ def _set_day_status(
 def _download_daily(
     db: sqlite3.Connection,
     day: date,
-    fetch_payload: Callable[[str], tuple[bytes | None, str, int | None, str | None]],
+    fetch_payload: FetchPayload,
 ) -> tuple[str, int, str | None]:
     url = _daily_url(day)
     payload, status, http_status, error = fetch_payload(url)
@@ -352,11 +354,12 @@ def _download_daily(
     try:
         ticks = decode_bi5(payload, day, "daily")
         if not ticks:
+            message = "Decompressed daily file contains no records"
             _save_source_file(
                 db, day, "daily", -1, "empty", url, payload,
-                http_status, 0, "Decompressed daily file contains no records",
+                http_status, 0, message,
             )
-            return "empty", 0, "Decompressed daily file contains no records"
+            return "empty", 0, message
 
         _save_source_file(
             db, day, "daily", -1, "success", url,
@@ -376,12 +379,17 @@ def _download_daily(
 def _download_legacy_hours(
     db: sqlite3.Connection,
     day: date,
-    fetch_payload: Callable[[str], tuple[bytes | None, str, int | None, str | None]],
+    fetch_payload: FetchPayload,
     delay: float,
-) -> tuple[int, int, list[int], list[int]]:
-    total_ticks = 0
+) -> tuple[list[int], list[int], list[int]]:
+    """Return successful, failed and attempted hours.
+
+    Successful, empty and 404 hours are terminal cached results. Only failed
+    hours are retried automatically on a later run.
+    """
     successful: list[int] = []
     failed: list[int] = []
+    attempted: list[int] = []
 
     for hour in range(24):
         cached = db.execute(
@@ -392,11 +400,14 @@ def _download_legacy_hours(
             (day.isoformat(), hour),
         ).fetchone()
 
-        if cached and cached["status"] == "success":
-            successful.append(hour)
+        if cached and cached["status"] in {"success", "empty", "not_found"}:
+            if cached["status"] == "success":
+                successful.append(hour)
             continue
 
+        attempted.append(hour)
         url = _hourly_url(day, hour)
+
         try:
             payload, status, http_status, error = fetch_payload(url)
 
@@ -420,7 +431,6 @@ def _download_legacy_hours(
                         payload, http_status, len(ticks),
                     )
                     _save_ticks(db, day, "hourly", ticks)
-                    total_ticks += len(ticks)
                     successful.append(hour)
         except Exception as exc:
             message = f"{type(exc).__name__}: {exc}"
@@ -432,7 +442,7 @@ def _download_legacy_hours(
         if delay:
             time.sleep(delay)
 
-    return total_ticks, len(successful), successful, failed
+    return successful, failed, attempted
 
 
 def day_coverage(db: sqlite3.Connection, day: date) -> dict[str, Any]:
@@ -450,10 +460,6 @@ def day_coverage(db: sqlite3.Connection, day: date) -> dict[str, Any]:
         """,
         (day.isoformat(),),
     ).fetchall()
-    tick_count = db.execute(
-        "SELECT COUNT(*) AS n FROM dukascopy_v11_ticks WHERE trading_date=?",
-        (day.isoformat(),),
-    ).fetchone()["n"]
 
     source_rows = [dict(row) for row in sources]
     hourly_success = [
@@ -464,14 +470,24 @@ def day_coverage(db: sqlite3.Connection, day: date) -> dict[str, Any]:
         int(row["hour_utc"]) for row in source_rows
         if row["layout"] == "hourly" and row["status"] == "failed"
     ]
+    hourly_empty = [
+        int(row["hour_utc"]) for row in source_rows
+        if row["layout"] == "hourly" and row["status"] == "empty"
+    ]
+    hourly_not_found = [
+        int(row["hour_utc"]) for row in source_rows
+        if row["layout"] == "hourly" and row["status"] == "not_found"
+    ]
 
     return {
         "date_utc": day.isoformat(),
         "status": day_row["status"] if day_row else "not_attempted",
         "source_layout": day_row["source_layout"] if day_row else None,
-        "tick_count": int(tick_count),
+        "tick_count": _total_day_ticks(db, day),
         "successful_legacy_hours": hourly_success,
         "failed_legacy_hours": hourly_failed,
+        "empty_legacy_hours": hourly_empty,
+        "not_found_legacy_hours": hourly_not_found,
         "source_files": source_rows,
         "decoder_version": DECODER_VERSION,
         "backtest_eligible": False,
@@ -485,29 +501,29 @@ def day_coverage(db: sqlite3.Connection, day: date) -> dict[str, Any]:
 def download_day(
     db: sqlite3.Connection,
     day: date,
-    fetch_hour: Callable[[date, int], tuple[list[dict[str, Any]], str]] | None = None,
-    request_delay_seconds: float = 0.15,
-    fetch_payload: Callable[
-        [str], tuple[bytes | None, str, int | None, str | None]
+    fetch_hour: Callable[
+        [date, int], tuple[list[dict[str, Any]], str]
     ] | None = None,
+    request_delay_seconds: float = 0.15,
+    fetch_payload: FetchPayload | None = None,
 ) -> dict[str, Any]:
     """Download one date daily-first, falling back only after daily HTTP 404."""
     if request_delay_seconds < 0:
         raise ValueError("request_delay_seconds cannot be negative")
 
-    cached = db.execute(
+    cached_day = db.execute(
         "SELECT status FROM dukascopy_v11_days WHERE trading_date=?",
         (day.isoformat(),),
     ).fetchone()
-    if cached and cached["status"] == "success_daily":
+
+    if cached_day and cached_day["status"] == "success_daily":
         return day_coverage(db, day) | {
             "attempted_this_run": False,
             "fallback_used": False,
         }
 
     if fetch_hour is not None:
-        # Compatibility adapter for the old test interface. New production
-        # downloads use the daily-file fetcher below.
+        # Compatibility adapter for the old test interface.
         ticks: list[dict[str, Any]] = []
         for hour in range(24):
             try:
@@ -517,40 +533,85 @@ def download_day(
             except Exception:
                 pass
         _save_ticks(db, day, "hourly", ticks)
-        _set_day_status(db, day, "legacy_test_adapter", "hourly", len(ticks))
+        _set_day_status(
+            db, day, "legacy_test_adapter", "hourly",
+            _total_day_ticks(db, day),
+        )
         return day_coverage(db, day) | {
             "attempted_this_run": True,
             "fallback_used": True,
         }
 
     fetcher = fetch_payload or _download_payload
-    daily_status, daily_count, daily_error = _download_daily(db, day, fetcher)
+
+    # Reuse a confirmed daily 404. Failed requests remain retryable.
+    daily_cached = db.execute(
+        """
+        SELECT status,error FROM dukascopy_v11_source_files
+        WHERE trading_date=? AND layout='daily' AND hour_utc=-1
+        """,
+        (day.isoformat(),),
+    ).fetchone()
+
+    if daily_cached and daily_cached["status"] == "success":
+        count = _total_day_ticks(db, day)
+        _set_day_status(db, day, "success_daily", "daily", count)
+        return day_coverage(db, day) | {
+            "attempted_this_run": False,
+            "fallback_used": False,
+        }
+
+    if daily_cached and daily_cached["status"] == "not_found":
+        daily_status = "not_found"
+        daily_error = daily_cached["error"] or "Cached HTTP 404"
+        daily_attempted = False
+    else:
+        daily_status, _, daily_error = _download_daily(db, day, fetcher)
+        daily_attempted = True
 
     if daily_status == "success":
-        _set_day_status(db, day, "success_daily", "daily", daily_count)
+        count = _total_day_ticks(db, day)
+        _set_day_status(db, day, "success_daily", "daily", count)
         return day_coverage(db, day) | {
             "attempted_this_run": True,
             "fallback_used": False,
         }
 
     if daily_status == "not_found":
-        legacy_count, successful_count, successful, failed = (
-            _download_legacy_hours(db, day, fetcher, request_delay_seconds)
+        successful, failed, attempted = _download_legacy_hours(
+            db, day, fetcher, request_delay_seconds
         )
-        legacy_status = (
-            "legacy_hourly_partial" if successful_count else "legacy_hourly_unavailable"
-        )
+        total_ticks = _total_day_ticks(db, day)
+
+        if failed and successful:
+            final_status = "legacy_hourly_partial"
+        elif failed:
+            final_status = "legacy_hourly_failed"
+        elif successful:
+            final_status = "legacy_hourly_partial"
+        else:
+            final_status = "legacy_hourly_unavailable"
+
         _set_day_status(
-            db, day, legacy_status, "hourly", legacy_count,
-            f"Daily endpoint returned 404; legacy successful hours={successful}",
+            db,
+            day,
+            final_status,
+            "hourly",
+            total_ticks,
+            (
+                "Daily endpoint returned 404; "
+                f"successful legacy hours={successful}; failed={failed}"
+            ),
         )
+
         result = day_coverage(db, day)
         result.update(
             {
-                "attempted_this_run": True,
+                "attempted_this_run": daily_attempted or bool(attempted),
                 "fallback_used": True,
-                "legacy_successful_hour_count": successful_count,
+                "legacy_successful_hour_count": len(successful),
                 "legacy_failed_hours_this_run": failed,
+                "legacy_attempted_hours_this_run": attempted,
             }
         )
         return result
@@ -561,9 +622,11 @@ def download_day(
         "invalid": "daily_invalid",
     }
     final_status = status_map.get(daily_status, "daily_unverified")
-    _set_day_status(db, day, final_status, "daily", 0, daily_error)
+    _set_day_status(
+        db, day, final_status, "daily", _total_day_ticks(db, day), daily_error
+    )
     return day_coverage(db, day) | {
-        "attempted_this_run": True,
+        "attempted_this_run": daily_attempted,
         "fallback_used": False,
     }
 
@@ -573,15 +636,36 @@ def export_report(
     days: list[date],
     path: Path,
 ) -> dict[str, Any]:
+    day_rows = [day_coverage(db, day) for day in days]
     report = {
         "generated_at_utc": datetime.now(timezone.utc).isoformat(),
-        "pipeline_version": "1.1",
+        "pipeline_version": PIPELINE_VERSION,
         "decoder_version": DECODER_VERSION,
         "paper_trading_only": True,
         "live_orders_enabled": False,
         "backtest_eligible": False,
-        "days": [day_coverage(db, day) for day in days],
+        "summary": {
+            "requested_day_count": len(days),
+            "daily_success_count": sum(
+                row["status"] == "success_daily" for row in day_rows
+            ),
+            "legacy_partial_day_count": sum(
+                row["status"] == "legacy_hourly_partial" for row in day_rows
+            ),
+            "failed_day_count": sum(
+                row["status"] in {
+                    "daily_request_failed",
+                    "daily_invalid",
+                    "legacy_hourly_failed",
+                }
+                for row in day_rows
+            ),
+            "total_ticks": sum(row["tick_count"] for row in day_rows),
+            "backtest_eligible_day_count": 0,
+        },
+        "days": day_rows,
     }
+
     path.parent.mkdir(parents=True, exist_ok=True)
     path.write_text(
         json.dumps(report, indent=2, ensure_ascii=False),
