@@ -5,9 +5,9 @@ on:
   workflow_dispatch:
     inputs:
       test_date:
-        description: "UTC date to inspect (YYYY-MM-DD)"
+        description: "UTC trading date (YYYY-MM-DD)"
         required: true
-        default: "2026-11-30"
+        default: "2026-11-27"
         type: string
       test_hour:
         description: "UTC hour for hourly-file sample (0-23)"
@@ -26,7 +26,7 @@ jobs:
   probe:
     name: Inspect daily and hourly BI5 files
     runs-on: ubuntu-latest
-    timeout-minutes: 10
+    timeout-minutes: 20
 
     steps:
       - name: Check out repository
@@ -42,7 +42,7 @@ jobs:
           python -m pip install --upgrade pip
           pip install "requests>=2.31,<3.0"
 
-      - name: Probe Dukascopy formats
+      - name: Run Dukascopy format probe
         env:
           TEST_DATE: ${{ inputs.test_date }}
           TEST_HOUR: ${{ inputs.test_hour }}
@@ -51,7 +51,7 @@ jobs:
             --date "$TEST_DATE" \
             --hour "$TEST_HOUR"
 
-      - name: Upload raw files and diagnostic report
+      - name: Upload raw BI5 files and diagnostics
         if: always()
         uses: actions/upload-artifact@v4
         with:
