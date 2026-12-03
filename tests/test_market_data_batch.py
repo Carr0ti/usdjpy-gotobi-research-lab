@@ -4,6 +4,7 @@ from __future__ import annotations
 from datetime import date
 from pathlib import Path
 
+import requests
 import pytest
 
 from gotobi_lab.market_data import batch, historical
@@ -173,3 +174,66 @@ def test_batch_rejects_invalid_limits(tmp_path: Path):
             report_dir=tmp_path / "reports",
             request_delay_seconds=-1,
         )
+
+
+def test_request_timeout_is_recorded_for_later_retry(monkeypatch):
+    def fake_get(*args, **kwargs):
+        raise requests.Timeout("simulated timeout")
+
+    monkeypatch.setattr(batch.requests, "get", fake_get)
+
+    payload, status, http_status, error = batch.fetch_payload_once(
+        "https://example.invalid/test.bi5"
+    )
+
+    assert payload is None
+    assert status == "failed"
+    assert http_status is None
+    assert "Timeout" in error
+
+
+def test_reports_are_written_for_an_empty_or_completed_batch(
+    tmp_path: Path,
+):
+    report_dir = tmp_path / "reports"
+
+    report = batch.run_batch(
+        start=date(2026, 11, 28),
+        end=date(2026, 11, 28),
+        database_path=tmp_path / "history.sqlite3",
+        report_dir=report_dir,
+        max_session_days=2,
+        request_delay_seconds=0,
+    )
+
+    assert report["selected_dates_this_run"] == 0
+    assert (report_dir / "historical_download_report.json").exists()
+    assert (report_dir / "historical_batch_report.json").exists()
+    assert (report_dir / "historical_batch_by_date.csv").exists()
+    assert (report_dir / "historical_batch_by_year.csv").exists()
+
+
+def test_reports_are_refreshed_after_processing_a_date(
+    tmp_path: Path,
+):
+    report_dir = tmp_path / "reports"
+
+    report = batch.run_batch(
+        start=date(2026, 11, 30),
+        end=date(2026, 11, 30),
+        database_path=tmp_path / "history.sqlite3",
+        report_dir=report_dir,
+        max_session_days=1,
+        request_delay_seconds=0,
+        downloader=_fake_success,
+    )
+
+    assert report["selected_dates_this_run"] == 1
+    assert report["pending_after_run"] == 0
+
+    saved_report = (
+        report_dir / "historical_batch_report.json"
+    ).read_text(encoding="utf-8")
+
+    assert '"success_daily"' in saved_report
+    assert '"backtest_eligible": false' in saved_report
