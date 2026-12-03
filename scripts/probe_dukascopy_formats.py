@@ -28,15 +28,20 @@ def main() -> int:
         raise SystemExit(f"Invalid probe date: {exc}") from exc
     if len(set(days)) != len(days):
         raise SystemExit("Probe dates must be unique")
+    if not days:
+        raise SystemExit("At least one probe date is required")
     if args.delay < 0:
         raise SystemExit("--delay cannot be negative")
+
     report = run_probe(days, Path(args.output), delay=args.delay)
-    print(f"Probe dates: {report['summary']['date_count']}")
-    print(f"Daily successes: {report['summary']['daily_success_count']}")
-    print(f"Daily HTTP 404: {report['summary']['daily_404_count']}")
-    print(f"Dates with sampled hourly data: {report['summary']['legacy_hourly_available_date_count']}")
-    print(f"Sampled overlap comparisons: {report['summary']['sampled_overlap_comparison_count']}")
-    print(f"All sampled overlaps match: {report['summary']['all_sampled_overlaps_match']}")
+    summary = report["summary"]
+    print(f"Probe version: {report['probe_version']}")
+    print(f"Probe dates: {summary['date_count']}")
+    print(f"Daily status counts: {summary['daily_status_counts']}")
+    print(f"Hourly sample status counts: {summary['hourly_sample_status_counts']}")
+    print(f"Dates with successful hourly samples: {summary['dates_with_any_successful_hourly_sample']}")
+    print(f"Sampled overlap matches/mismatches: {summary['sampled_overlap_match_count']}/{summary['sampled_overlap_mismatch_count']}")
+    print(f"Date conclusions: {summary['date_conclusion_counts']}")
     print("Backtest eligibility: DISABLED")
     print(f"Report: {args.output}")
     return 0
