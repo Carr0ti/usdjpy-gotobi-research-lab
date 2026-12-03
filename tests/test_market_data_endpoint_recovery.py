@@ -36,7 +36,8 @@ def test_daily_transient_retries_then_success_and_hourly_overlap_is_checked(
     def fetch(url):
         calls[url] = calls.get(url, 0) + 1
 
-        if url.endswith("/06_ticks.bi5"):
+        # June 2, 2003 daily file: day-of-month is 02.
+        if url.endswith("/02_ticks.bi5"):
             if calls[url] == 1:
                 return None, 503, "HTTP 503"
 
