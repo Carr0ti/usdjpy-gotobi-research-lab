@@ -16,7 +16,7 @@ on:
       max_session_days:
         description: "Maximum unfinished FX session dates per run"
         required: true
-        default: "20"
+        default: "2"
         type: string
       request_delay:
         description: "Delay between legacy hourly requests in seconds"
@@ -26,6 +26,7 @@ on:
 
 permissions:
   contents: read
+  actions: read
 
 concurrency:
   group: historical-market-data-${{ github.ref }}
@@ -52,13 +53,70 @@ jobs:
           python -m pip install --upgrade pip
           pip install -e ".[market-data,dev]"
 
-      - name: Restore historical SQLite database
+      - name: Restore historical SQLite cache
         uses: actions/cache@v4
         with:
           path: data/raw/
           key: historical-db-${{ github.ref_name }}-${{ github.run_id }}
           restore-keys: |
             historical-db-${{ github.ref_name }}-
+
+      - name: Restore newest previous batch artifact
+        env:
+          GH_TOKEN: ${{ github.token }}
+        shell: bash
+        run: |
+          set -euo pipefail
+
+          mkdir -p data/raw
+          RESTORE_DIR="$RUNNER_TEMP/historical-restore"
+          mkdir -p "$RESTORE_DIR"
+
+          echo "Searching recent runs for the newest saved database artifact..."
+
+          RUN_IDS=$(gh run list \
+            --workflow historical-batch-download.yml \
+            --branch "$GITHUB_REF_NAME" \
+            --limit 20 \
+            --json databaseId \
+            --jq '.[].databaseId')
+
+          RESTORED="false"
+
+          while IFS= read -r RUN_ID; do
+            [ -n "$RUN_ID" ] || continue
+            [ "$RUN_ID" != "$GITHUB_RUN_ID" ] || continue
+
+            echo "Checking previous run: $RUN_ID"
+
+            rm -rf "$RESTORE_DIR"
+            mkdir -p "$RESTORE_DIR"
+
+            if gh run download "$RUN_ID" \
+              --name "historical-market-data-batch-$RUN_ID" \
+              --dir "$RESTORE_DIR"; then
+
+              DB_FILE=$(find "$RESTORE_DIR" \
+                -type f \
+                -name "historical_market_data.sqlite3" \
+                -print -quit)
+
+              if [ -n "$DB_FILE" ]; then
+                SOURCE_DIR=$(dirname "$DB_FILE")
+                cp -a "$SOURCE_DIR/." data/raw/
+
+                echo "Restored database from run $RUN_ID"
+                RESTORED="true"
+                break
+              fi
+            fi
+          done <<< "$RUN_IDS"
+
+          if [ "$RESTORED" = "false" ]; then
+            echo "No previous batch artifact found; using cache or a new database."
+          fi
+
+          ls -lah data/raw/ || true
 
       - name: Run resumable historical batch
         env:
