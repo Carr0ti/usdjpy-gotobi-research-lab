@@ -102,7 +102,9 @@ def test_same_full_range_resumes_at_next_unfinished_session(
     ]
 
 
-def test_failed_date_is_retried_on_next_run(tmp_path: Path):
+def test_failed_date_is_retried_when_no_unattempted_dates_remain(
+    tmp_path: Path,
+):
     calls = []
 
     def first_downloader(db, day, request_delay_seconds=0):
@@ -131,6 +133,92 @@ def test_failed_date_is_retried_on_next_run(tmp_path: Path):
     assert first["pending_after_run"] == 1
     assert second["pending_after_run"] == 0
     assert calls == [date(2026, 11, 30)]
+
+
+def test_unattempted_dates_are_prioritized_over_old_failures(
+    tmp_path: Path,
+):
+    database_path = tmp_path / "history.sqlite3"
+    db = historical.connect_database(database_path)
+
+    try:
+        historical._set_day_status(
+            db,
+            date(2003, 1, 1),
+            "daily_request_failed",
+            "daily",
+            0,
+            "Simulated old failure",
+        )
+    finally:
+        db.close()
+
+    calls = []
+
+    def downloader(db, day, request_delay_seconds=0):
+        calls.append(day)
+        return _fake_failure(db, day, request_delay_seconds)
+
+    report = batch.run_batch(
+        start=date(2003, 1, 1),
+        end=date(2003, 1, 5),
+        database_path=database_path,
+        report_dir=tmp_path / "reports",
+        max_session_days=2,
+        request_delay_seconds=0,
+        downloader=downloader,
+    )
+
+    assert calls == [
+        date(2003, 1, 2),
+        date(2003, 1, 3),
+    ]
+    assert report["never_attempted_dates_before_run"] == 4
+    assert report["selected_dates_this_run"] == 2
+    assert report["pending_after_run"] == 5
+
+
+def test_old_failure_is_retried_after_all_dates_have_been_attempted(
+    tmp_path: Path,
+):
+    database_path = tmp_path / "history.sqlite3"
+    report_dir = tmp_path / "reports"
+
+    first_calls = []
+
+    def fail_all(db, day, request_delay_seconds=0):
+        first_calls.append(day)
+        return _fake_failure(db, day, request_delay_seconds)
+
+    kwargs = {
+        "start": date(2003, 1, 1),
+        "end": date(2003, 1, 2),
+        "database_path": database_path,
+        "report_dir": report_dir,
+        "max_session_days": 2,
+        "request_delay_seconds": 0,
+    }
+
+    first = batch.run_batch(**kwargs, downloader=fail_all)
+
+    retry_calls = []
+
+    def succeed(db, day, request_delay_seconds=0):
+        retry_calls.append(day)
+        return _fake_success(db, day, request_delay_seconds)
+
+    second = batch.run_batch(**kwargs, downloader=succeed)
+
+    assert first_calls == [
+        date(2003, 1, 1),
+        date(2003, 1, 2),
+    ]
+    assert second["never_attempted_dates_before_run"] == 0
+    assert retry_calls == [
+        date(2003, 1, 1),
+        date(2003, 1, 2),
+    ]
+    assert second["pending_after_run"] == 0
 
 
 def test_saturday_is_skipped(tmp_path: Path):
@@ -237,3 +325,4 @@ def test_reports_are_refreshed_after_processing_a_date(
 
     assert '"success_daily"' in saved_report
     assert '"backtest_eligible": false' in saved_report
+    assert '"batch_version": "1.6"' in saved_report
