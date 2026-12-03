@@ -63,7 +63,7 @@ def test_daily_transient_retries_then_success_and_hourly_overlap_is_checked(
     assert row["daily"]["status"] == "success"
     assert row["overlap_comparisons"][0]["exact_match"] is True
     assert report["summary"]["overlap_match_count"] == 1
-    assert report["backtest_eligible"] is False
+    assert report["summary"]["backtest_eligible"] is False
 
     saved = json.loads(
         (tmp_path / "recovery.json").read_text()
