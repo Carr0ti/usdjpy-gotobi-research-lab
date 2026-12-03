@@ -1,0 +1,85 @@
+name: Historical Market Data Batch
+
+on:
+  workflow_dispatch:
+    inputs:
+      start_date:
+        description: "First UTC date (YYYY-MM-DD)"
+        required: true
+        default: "2003-01-01"
+        type: string
+      end_date:
+        description: "Last UTC date inclusive (YYYY-MM-DD)"
+        required: true
+        default: "2026-12-31"
+        type: string
+      max_session_days:
+        description: "Maximum unfinished FX session dates per run"
+        required: true
+        default: "20"
+        type: string
+      request_delay:
+        description: "Delay between legacy hourly requests in seconds"
+        required: true
+        default: "0.5"
+        type: string
+
+permissions:
+  contents: read
+
+concurrency:
+  group: historical-market-data-${{ github.ref }}
+  cancel-in-progress: false
+
+jobs:
+  download:
+    name: Download and checkpoint historical batches
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+
+    steps:
+      - name: Check out repository
+        uses: actions/checkout@v4
+
+      - name: Set up Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+          cache: pip
+
+      - name: Install project and dependencies
+        run: |
+          python -m pip install --upgrade pip
+          pip install -e ".[market-data,dev]"
+
+      - name: Restore historical SQLite database
+        uses: actions/cache@v4
+        with:
+          path: data/raw/
+          key: historical-db-${{ github.ref_name }}-${{ github.run_id }}
+          restore-keys: |
+            historical-db-${{ github.ref_name }}-
+
+      - name: Run resumable historical batch
+        env:
+          START_DATE: ${{ inputs.start_date }}
+          END_DATE: ${{ inputs.end_date }}
+          MAX_SESSION_DAYS: ${{ inputs.max_session_days }}
+          REQUEST_DELAY: ${{ inputs.request_delay }}
+        run: |
+          python scripts/download_historical_batch.py \
+            --start-date "$START_DATE" \
+            --end-date "$END_DATE" \
+            --max-session-days "$MAX_SESSION_DAYS" \
+            --delay "$REQUEST_DELAY"
+
+      - name: Upload database and batch reports
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: historical-market-data-batch-${{ github.run_id }}
+          path: |
+            data/raw/
+            data/reports/historical-batch/
+          if-no-files-found: warn
+          retention-days: 30
