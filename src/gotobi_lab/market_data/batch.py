@@ -4,7 +4,6 @@ from __future__ import annotations
 import csv
 import json
 import sqlite3
-import time
 from collections import Counter, defaultdict
 from datetime import date, datetime, timedelta, timezone
 from pathlib import Path
@@ -20,9 +19,9 @@ from gotobi_lab.market_data.historical import (
     _set_day_status,
 )
 
-BATCH_VERSION = "1.5"
+BATCH_VERSION = "1.6"
 REQUEST_TIMEOUT = (5, 8)
-USER_AGENT = "USDJPY-Gotobi-Research-Lab/1.5"
+USER_AGENT = "USDJPY-Gotobi-Research-Lab/1.6"
 
 RETRYABLE_DAY_STATUSES = {
     "daily_request_failed",
@@ -52,11 +51,7 @@ def is_expected_fx_session_date(day: date) -> bool:
 def fetch_payload_once(
     url: str,
 ) -> tuple[bytes | None, str, int | None, str | None]:
-    """Make one bounded request; retry failures in a later workflow run.
-
-    This deliberately avoids several long retries inside a single batch.
-    The downloader records failures in SQLite, so the next run can resume.
-    """
+    """Make one bounded request; retry failures in a later workflow run."""
     try:
         response = requests.get(
             url,
@@ -114,6 +109,55 @@ def is_day_pending(db: sqlite3.Connection, day: date) -> bool:
     return status in RETRYABLE_DAY_STATUSES
 
 
+def _date_has_attempt_record(
+    db: sqlite3.Connection,
+    day: date,
+) -> bool:
+    """Check whether the date has ever been recorded in the database."""
+    row = db.execute(
+        """
+        SELECT 1
+        FROM dukascopy_v11_days
+        WHERE trading_date=?
+        """,
+        (day.isoformat(),),
+    ).fetchone()
+
+    return row is not None
+
+
+def select_batch_dates(
+    db: sqlite3.Connection,
+    session_dates: list[date],
+    max_session_days: int,
+) -> tuple[list[date], int, int]:
+    """Select never-attempted dates before retrying previously attempted ones.
+
+    This prevents a persistent early historical outage from starving every
+    later date in the requested range.
+    """
+    if max_session_days < 1:
+        raise ValueError("max_session_days must be at least 1")
+
+    pending_dates = [
+        day for day in session_dates if is_day_pending(db, day)
+    ]
+
+    never_attempted = []
+    previously_attempted = []
+
+    for day in pending_dates:
+        if _date_has_attempt_record(db, day):
+            previously_attempted.append(day)
+        else:
+            never_attempted.append(day)
+
+    ordered_pending = never_attempted + previously_attempted
+    selected = ordered_pending[:max_session_days]
+
+    return selected, len(pending_dates), len(never_attempted)
+
+
 def _write_json(path: Path, value: dict[str, Any]) -> None:
     path.parent.mkdir(parents=True, exist_ok=True)
     path.write_text(
@@ -163,7 +207,9 @@ def _coverage_rows(
     return rows
 
 
-def _year_summary(rows: list[dict[str, Any]]) -> list[dict[str, Any]]:
+def _year_summary(
+    rows: list[dict[str, Any]],
+) -> list[dict[str, Any]]:
     grouped: dict[str, list[dict[str, Any]]] = defaultdict(list)
 
     for row in rows:
@@ -210,10 +256,11 @@ def _write_checkpoint_reports(
     all_session_dates: list[date],
     selected_dates: list[date],
     pending_before: int,
+    never_attempted_before: int,
     max_session_days: int,
     request_delay_seconds: float,
 ) -> dict[str, Any]:
-    """Write the latest reports while the batch is still running."""
+    """Write reports while the batch is still running."""
     report_dir.mkdir(parents=True, exist_ok=True)
 
     coverage = _coverage_rows(db, all_session_dates)
@@ -257,7 +304,9 @@ def _write_checkpoint_reports(
         yearly,
     )
 
-    selected_rows = [day_coverage(db, day) for day in selected_dates]
+    selected_rows = [
+        day_coverage(db, day) for day in selected_dates
+    ]
 
     report = {
         "generated_at_utc": datetime.now(timezone.utc).isoformat(),
@@ -269,6 +318,10 @@ def _write_checkpoint_reports(
             "Conventional global FX week; Saturdays skipped; "
             "Sundays treated as partial sessions."
         ),
+        "selection_policy": (
+            "Never-attempted dates are processed before previously "
+            "attempted dates that remain pending."
+        ),
         "max_session_days_per_run": max_session_days,
         "request_timeout_seconds": {
             "connect": REQUEST_TIMEOUT[0],
@@ -278,6 +331,7 @@ def _write_checkpoint_reports(
         "request_delay_seconds": request_delay_seconds,
         "expected_session_dates_in_range": len(all_session_dates),
         "pending_before_run": pending_before,
+        "never_attempted_dates_before_run": never_attempted_before,
         "selected_dates_this_run": len(selected_dates),
         "pending_after_run": pending_after,
         "completed_dates_after_run": len(all_session_dates) - pending_after,
@@ -292,7 +346,7 @@ def _write_checkpoint_reports(
         "limitations": [
             "A successful download does not automatically approve a date for backtesting.",
             "A daily HTTP 404 triggers the existing legacy hourly fallback.",
-            "Transient failures are recorded and retried on a later workflow run.",
+            "Transient failures are recorded and retried after never-attempted dates have been processed.",
             "A fully closed Saturday is skipped; Sunday is a partial FX session.",
             "The weekly FX schedule is a conventional calendar, not a provider-uptime guarantee.",
             "Provider availability and historical data quality still require separate validation.",
@@ -315,7 +369,7 @@ def run_batch(
         [str], tuple[bytes | None, str, int | None, str | None]
     ] | None = None,
 ) -> dict[str, Any]:
-    """Process the earliest unfinished FX dates and checkpoint after each one."""
+    """Process unattempted dates first, then retry pending historical dates."""
     if end < start:
         raise ValueError("end must be on or after start")
     if max_session_days < 1:
@@ -332,14 +386,16 @@ def run_batch(
     db = connect_database(database_path)
 
     try:
-        pending_before_dates = [
-            day for day in all_session_dates if is_day_pending(db, day)
-        ]
-        pending_before = len(pending_before_dates)
-        selected_dates = pending_before_dates[:max_session_days]
+        selected_dates, pending_before, never_attempted_before = (
+            select_batch_dates(
+                db,
+                all_session_dates,
+                max_session_days,
+            )
+        )
+
         processed_dates: list[date] = []
 
-        # Create an initial report before network requests begin.
         report = _write_checkpoint_reports(
             db,
             start,
@@ -348,6 +404,7 @@ def run_batch(
             all_session_dates,
             processed_dates,
             pending_before,
+            never_attempted_before,
             max_session_days,
             request_delay_seconds,
         )
@@ -402,7 +459,6 @@ def run_batch(
                 flush=True,
             )
 
-            # Reports are refreshed after every processed date.
             report = _write_checkpoint_reports(
                 db,
                 start,
@@ -411,6 +467,7 @@ def run_batch(
                 all_session_dates,
                 processed_dates,
                 pending_before,
+                never_attempted_before,
                 max_session_days,
                 request_delay_seconds,
             )
@@ -422,15 +479,20 @@ def run_batch(
             f"{report['expected_session_dates_in_range']}"
         )
         print(f"Pending before run: {pending_before}")
+        print(f"Never attempted before run: {never_attempted_before}")
         print(f"Processed this run: {len(processed_dates)}")
         print(f"Pending after run: {report['pending_after_run']}")
         print(f"Accumulated ticks: {report['total_ticks_in_range']}")
         print("Backtest eligibility: DISABLED")
 
         if report["pending_after_run"]:
-            print("Run this workflow again with the same date range to continue.")
+            print(
+                "Run this workflow again with the same date range to continue."
+            )
         else:
-            print("All expected session dates in the requested range are terminal.")
+            print(
+                "All expected session dates in the requested range are terminal."
+            )
 
         return report
 
