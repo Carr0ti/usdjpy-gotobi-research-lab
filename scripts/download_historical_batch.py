@@ -34,7 +34,7 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument(
         "--max-session-days",
         type=int,
-        default=20,
+        default=2,
         help="Maximum unfinished FX session dates processed per run",
     )
     parser.add_argument(
@@ -80,9 +80,7 @@ def main() -> int:
     print("  data/reports/historical-batch/historical_batch_by_year.csv")
     print("  data/reports/historical-batch/historical_batch_by_date.csv")
     print("")
-    print(
-        f"Remaining session dates: {report['pending_after_run']}"
-    )
+    print(f"Remaining session dates: {report['pending_after_run']}")
 
     return 0
 
