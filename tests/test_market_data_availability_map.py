@@ -54,7 +54,7 @@ def test_daily_success_and_hourly_overlap_are_recorded(tmp_path):
     assert len(result["daily_hourly_comparisons"]) == 1
     assert result["daily_hourly_comparisons"][0]["exact_match"] is True
     assert report["summary"]["overlap_match_count"] == 1
-    assert report["backtest_eligible"] if "backtest_eligible" in report else False
+    assert report["summary"]["backtest_eligible"] is False
     assert report["policy"]["production_database_modified"] is False
     assert (tmp_path / "dukascopy_availability_map.json").is_file()
     assert (tmp_path / "dukascopy_availability_by_date.csv").is_file()
