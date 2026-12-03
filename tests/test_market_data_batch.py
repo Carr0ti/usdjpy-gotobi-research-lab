@@ -4,11 +4,13 @@ from __future__ import annotations
 from datetime import date
 from pathlib import Path
 
-from gotobi_lab.market_data import batch
+import pytest
+
+from gotobi_lab.market_data import batch, historical
 
 
 def _fake_success(db, day, request_delay_seconds=0):
-    batch._set_day_status(
+    historical._set_day_status(
         db,
         day,
         "success_daily",
@@ -16,14 +18,14 @@ def _fake_success(db, day, request_delay_seconds=0):
         10,
     )
 
-    return batch.day_coverage(db, day) | {
+    return historical.day_coverage(db, day) | {
         "attempted_this_run": True,
         "fallback_used": False,
     }
 
 
 def _fake_failure(db, day, request_delay_seconds=0):
-    batch._set_day_status(
+    historical._set_day_status(
         db,
         day,
         "daily_request_failed",
@@ -32,7 +34,7 @@ def _fake_failure(db, day, request_delay_seconds=0):
         "Simulated temporary failure",
     )
 
-    return batch.day_coverage(db, day) | {
+    return historical.day_coverage(db, day) | {
         "attempted_this_run": True,
         "fallback_used": False,
     }
@@ -154,8 +156,6 @@ def test_saturday_is_skipped(tmp_path: Path):
 
 
 def test_batch_rejects_invalid_limits(tmp_path: Path):
-    import pytest
-
     with pytest.raises(ValueError, match="at least 1"):
         batch.run_batch(
             start=date(2026, 11, 30),
@@ -172,4 +172,4 @@ def test_batch_rejects_invalid_limits(tmp_path: Path):
             database_path=tmp_path / "history.sqlite3",
             report_dir=tmp_path / "reports",
             request_delay_seconds=-1,
-  )
+        )
