@@ -1,0 +1,70 @@
+
+name: USDJPY Automatic Historical Collection
+
+on:
+  workflow_dispatch:
+    inputs:
+      timeframe:
+        description: "Collection timeframe"
+        required: true
+        type: choice
+        options:
+          - tick
+          - s1
+          - m1
+          - m5
+          - m15
+          - m30
+          - h1
+          - h4
+          - d1
+          - mn1
+        default: tick
+
+      cursor_date:
+        description: "Internal resume date (UTC)"
+        required: true
+        type: string
+        default: "2003-05-04"
+
+      attempt:
+        description: "Automatic retry counter"
+        required: true
+        type: string
+        default: "0"
+
+permissions:
+  contents: write
+  actions: write
+
+concurrency:
+  group: usdjpy-automatic-collection
+  cancel-in-progress: false
+
+jobs:
+  collect:
+    name: Collect USDJPY historical data
+    runs-on: ubuntu-latest
+    timeout-minutes: 360
+
+    steps:
+      - name: Check out repository
+        uses: actions/checkout@v4
+
+      - name: Set up Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: "20"
+
+      - name: Set up Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: Run automatic collection manager
+        env:
+          GH_TOKEN: ${{ github.token }}
+          INPUT_TIMEFRAME: ${{ inputs.timeframe }}
+          INPUT_CURSOR_DATE: ${{ inputs.cursor_date }}
+          INPUT_ATTEMPT: ${{ inputs.attempt }}
+        run: python scripts/dukascopy_auto_collect.py
