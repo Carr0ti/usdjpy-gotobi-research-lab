@@ -16,10 +16,10 @@ on:
       max_session_days:
         description: "Maximum unfinished FX session dates per run"
         required: true
-        default: "2"
+        default: "20"
         type: string
       request_delay:
-        description: "Delay between legacy hourly requests in seconds"
+        description: "Delay between completed dates in seconds"
         required: true
         default: "0.5"
         type: string
