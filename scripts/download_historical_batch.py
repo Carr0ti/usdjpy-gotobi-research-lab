@@ -34,14 +34,14 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument(
         "--max-session-days",
         type=int,
-        default=2,
+        default=20,
         help="Maximum unfinished FX session dates processed per run",
     )
     parser.add_argument(
         "--delay",
         type=float,
         default=0.5,
-        help="Delay between legacy hourly requests in seconds",
+        help="Delay between completed dates in seconds",
     )
 
     return parser.parse_args()
@@ -58,10 +58,8 @@ def main() -> int:
 
     if end < start:
         raise SystemExit("--end-date must be on or after --start-date")
-
     if args.max_session_days < 1:
         raise SystemExit("--max-session-days must be at least 1")
-
     if args.delay < 0:
         raise SystemExit("--delay cannot be negative")
 
