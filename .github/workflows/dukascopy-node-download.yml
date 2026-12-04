@@ -1,0 +1,199 @@
+
+name: Dukascopy Node Historical Download
+
+on:
+  workflow_dispatch:
+    inputs:
+      timeframe:
+        description: "tick or candle timeframe"
+        required: true
+        type: choice
+        options:
+          - tick
+          - s1
+          - m1
+          - m5
+          - m15
+          - m30
+          - h1
+          - h4
+          - d1
+          - mn1
+        default: tick
+
+      start_date:
+        description: "Start date inclusive (UTC), YYYY-MM-DD"
+        required: true
+        type: string
+        default: "2003-05-04"
+
+      end_date:
+        description: "End date exclusive (UTC), YYYY-MM-DD"
+        required: true
+        type: string
+        default: "2003-05-05"
+
+      candle_price:
+        description: "Candle side; both downloads bid and ask"
+        required: true
+        type: choice
+        options:
+          - both
+          - bid
+          - ask
+        default: both
+
+      batch_size:
+        description: "Requests per batch"
+        required: true
+        type: choice
+        options:
+          - "2"
+          - "5"
+          - "10"
+        default: "5"
+
+      batch_pause_ms:
+        description: "Pause between batches"
+        required: true
+        type: choice
+        options:
+          - "1000"
+          - "2000"
+          - "3000"
+          - "5000"
+        default: "2000"
+
+permissions:
+  contents: read
+
+concurrency:
+  group: dukascopy-node-${{ github.ref }}-${{ inputs.timeframe }}
+  cancel-in-progress: false
+
+jobs:
+  download:
+    name: Download USDJPY ${{ inputs.timeframe }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 360
+
+    steps:
+      - name: Check out repository
+        uses: actions/checkout@v4
+
+      - name: Set up Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: "20"
+
+      - name: Restore Dukascopy response cache
+        uses: actions/cache@v4
+        with:
+          path: .dukascopy-cache/
+          key: dukascopy-node-${{ github.ref_name }}-${{ github.run_id }}
+          restore-keys: |
+            dukascopy-node-${{ github.ref_name }}-
+
+      - name: Validate date range
+        env:
+          START_DATE: ${{ inputs.start_date }}
+          END_DATE: ${{ inputs.end_date }}
+        shell: bash
+        run: |
+          set -euo pipefail
+
+          [[ "$START_DATE" =~ ^[0-9]{4}-[0-9]{2}-[0-9]{2}$ ]]
+          [[ "$END_DATE" =~ ^[0-9]{4}-[0-9]{2}-[0-9]{2}$ ]]
+
+          START_EPOCH=$(date -u -d "$START_DATE" +%s)
+          END_EPOCH=$(date -u -d "$END_DATE" +%s)
+
+          (( END_EPOCH > START_EPOCH ))
+
+          echo "UTC range: [$START_DATE, $END_DATE)"
+          echo "End date is exclusive."
+
+      - name: Download USDJPY data
+        env:
+          TIMEFRAME: ${{ inputs.timeframe }}
+          START_DATE: ${{ inputs.start_date }}
+          END_DATE: ${{ inputs.end_date }}
+          CANDLE_PRICE: ${{ inputs.candle_price }}
+          BATCH_SIZE: ${{ inputs.batch_size }}
+          BATCH_PAUSE_MS: ${{ inputs.batch_pause_ms }}
+        shell: bash
+        run: |
+          set -euo pipefail
+
+          download_one() {
+            local side="$1"
+            local output_dir="data/dukascopy-node/$TIMEFRAME/$side"
+            local file_name="usdjpy-$TIMEFRAME-$side-$START_DATE-$END_DATE"
+
+            mkdir -p "$output_dir"
+
+            echo "Downloading USDJPY $TIMEFRAME ($side)"
+
+            npx --yes dukascopy-node@1.52.0 \
+              -i usdjpy \
+              -from "$START_DATE" \
+              -to "$END_DATE" \
+              -t "$TIMEFRAME" \
+              -p "$side" \
+              -f csv \
+              -dir "$output_dir" \
+              -fn "$file_name" \
+              -v \
+              --flats \
+              --batch-size "$BATCH_SIZE" \
+              --batch-pause "$BATCH_PAUSE_MS" \
+              --retries 3 \
+              --cache \
+              --cache-path .dukascopy-cache
+          }
+
+          if [ "$TIMEFRAME" = "tick" ]; then
+            # Tick data includes bid and ask in the same output.
+            download_one bid
+
+          elif [ "$CANDLE_PRICE" = "both" ]; then
+            download_one bid
+            download_one ask
+
+          else
+            download_one "$CANDLE_PRICE"
+          fi
+
+      - name: Write download manifest
+        if: always()
+        env:
+          TIMEFRAME: ${{ inputs.timeframe }}
+          START_DATE: ${{ inputs.start_date }}
+          END_DATE: ${{ inputs.end_date }}
+          CANDLE_PRICE: ${{ inputs.candle_price }}
+        run: |
+          mkdir -p data/dukascopy-node
+
+          cat > data/dukascopy-node/download-manifest.txt <<EOF
+          instrument=usdjpy
+          package=dukascopy-node@1.52.0
+          timeframe=$TIMEFRAME
+          start_date_inclusive_utc=$START_DATE
+          end_date_exclusive_utc=$END_DATE
+          candle_price=$CANDLE_PRICE
+          tick_price_sides=bid_and_ask
+          output_format=csv
+          candle_volumes=included
+          zero_volume_candles=included
+          timestamps=unix_epoch_milliseconds_utc
+          EOF
+
+      - name: Upload downloaded data
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: usdjpy-dukascopy-${{ inputs.timeframe }}-${{ github.run_id }}
+          path: data/dukascopy-node/
+          if-no-files-found: warn
+          compression-level: 1
+          retention-days: 90
