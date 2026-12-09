@@ -1,0 +1,115 @@
+
+name: Hyperliquid USDJPY Fee Check
+
+on:
+  workflow_dispatch:
+    inputs:
+      wallet:
+        description: "Optional public wallet address (0x...)"
+        required: false
+        type: string
+
+permissions:
+  contents: read
+
+jobs:
+  check:
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+
+    steps:
+      - name: Query Hyperliquid API
+        env:
+          WALLET: ${{ inputs.wallet }}
+        run: |
+          python - <<'PY'
+          import json
+          import os
+          import urllib.request
+          from datetime import datetime, timezone
+
+          API = "https://api.hyperliquid.xyz/info"
+
+          def post(payload):
+              data = json.dumps(payload).encode()
+              req = urllib.request.Request(
+                  API,
+                  data=data,
+                  headers={"Content-Type": "application/json"},
+                  method="POST"
+              )
+              with urllib.request.urlopen(req, timeout=30) as r:
+                  return json.loads(r.read().decode())
+
+          report = {
+              "checked_at_utc": datetime.now(
+                  timezone.utc
+              ).isoformat(),
+              "market_metadata_xyz": None,
+              "perp_dexes": None,
+              "account_user_fees": None,
+              "errors": []
+          }
+
+          requests = {
+              "market_metadata_xyz": {
+                  "type": "meta",
+                  "dex": "xyz"
+              },
+              "perp_dexes": {
+                  "type": "perpDexs"
+              }
+          }
+
+          for name, payload in requests.items():
+              try:
+                  report[name] = post(payload)
+                  print(f"\n{name}: SUCCESS")
+                  print(json.dumps(report[name], indent=2))
+              except Exception as e:
+                  report["errors"].append({
+                      "section": name,
+                      "error": repr(e)
+                  })
+                  print(f"{name}: FAILED: {e}")
+
+          wallet = os.environ.get("WALLET", "").strip()
+
+          if wallet:
+              if len(wallet) != 42 or not wallet.startswith("0x"):
+                  report["errors"].append({
+                      "section": "userFees",
+                      "error": "Invalid public wallet address"
+                  })
+              else:
+                  try:
+                      report["account_user_fees"] = post({
+                          "type": "userFees",
+                          "user": wallet
+                      })
+                      print("\nACCOUNT FEES:")
+                      print(json.dumps(
+                          report["account_user_fees"],
+                          indent=2
+                      ))
+                  except Exception as e:
+                      report["errors"].append({
+                          "section": "userFees",
+                          "error": repr(e)
+                      })
+
+          with open(
+              "hyperliquid-usdjpy-fee-report.json",
+              "w"
+          ) as f:
+              json.dump(report, f, indent=2)
+
+          print("\nREPORT SAVED")
+          PY
+
+      - name: Upload API report
+        uses: actions/upload-artifact@v4
+        with:
+          name: hyperliquid-usdjpy-fee-report
+          path: hyperliquid-usdjpy-fee-report.json
+          retention-days: 14
