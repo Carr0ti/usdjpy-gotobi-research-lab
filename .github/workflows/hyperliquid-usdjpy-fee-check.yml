@@ -1,12 +1,12 @@
 
-name: Hyperliquid USDJPY Fee Check
+name: Hyperliquid USDJPY Effective Fee Check
 
 on:
   workflow_dispatch:
     inputs:
       wallet:
-        description: "Optional public wallet address (0x...)"
-        required: false
+        description: "Your public Hyperliquid wallet address (0x...)"
+        required: true
         type: string
 
 permissions:
@@ -18,7 +18,7 @@ jobs:
     timeout-minutes: 5
 
     steps:
-      - name: Query Hyperliquid API
+      - name: Query API and calculate effective fees
         env:
           WALLET: ${{ inputs.wallet }}
         run: |
@@ -27,8 +27,10 @@ jobs:
           import os
           import urllib.request
           from datetime import datetime, timezone
+          from decimal import Decimal
 
           API = "https://api.hyperliquid.xyz/info"
+          COIN = "xyz:JPY"
 
           def post(payload):
               data = json.dumps(payload).encode()
@@ -41,62 +43,137 @@ jobs:
               with urllib.request.urlopen(req, timeout=30) as r:
                   return json.loads(r.read().decode())
 
+          wallet = os.environ.get("WALLET", "").strip()
+
+          if len(wallet) != 42 or not wallet.startswith("0x"):
+              raise SystemExit("Invalid public wallet address.")
+
           report = {
               "checked_at_utc": datetime.now(
                   timezone.utc
               ).isoformat(),
-              "market_metadata_xyz": None,
-              "perp_dexes": None,
+              "market": COIN,
+              "market_metadata": None,
               "account_user_fees": None,
+              "effective_market_fees": None,
               "errors": []
           }
 
-          requests = {
-              "market_metadata_xyz": {
+          try:
+              meta = post({
                   "type": "meta",
                   "dex": "xyz"
-              },
-              "perp_dexes": {
-                  "type": "perpDexs"
-              }
-          }
+              })
 
-          for name, payload in requests.items():
-              try:
-                  report[name] = post(payload)
-                  print(f"\n{name}: SUCCESS")
-                  print(json.dumps(report[name], indent=2))
-              except Exception as e:
-                  report["errors"].append({
-                      "section": name,
-                      "error": repr(e)
-                  })
-                  print(f"{name}: FAILED: {e}")
+              market = next(
+                  (
+                      item for item in meta.get("universe", [])
+                      if item.get("name") == COIN
+                  ),
+                  None
+              )
 
-          wallet = os.environ.get("WALLET", "").strip()
+              if market is None:
+                  raise RuntimeError("xyz:JPY not found.")
 
-          if wallet:
-              if len(wallet) != 42 or not wallet.startswith("0x"):
-                  report["errors"].append({
-                      "section": "userFees",
-                      "error": "Invalid public wallet address"
-                  })
+              fees = post({
+                  "type": "userFees",
+                  "user": wallet
+              })
+
+              report["market_metadata"] = market
+              report["account_user_fees"] = fees
+
+              growth = market.get("growthMode") == "enabled"
+              scale = Decimal(
+                  str(market.get("deployerFeeScale", "0"))
+              )
+
+              growth_multiplier = (
+                  Decimal("0.1") if growth else Decimal("1")
+              )
+
+              hip3_multiplier = (
+                  scale + Decimal("1")
+                  if scale < 1
+                  else scale * Decimal("2")
+              )
+
+              referral = Decimal(
+                  str(fees.get("activeReferralDiscount", "0"))
+              )
+
+              base_taker = Decimal(
+                  str(fees["userCrossRate"])
+              )
+              base_maker = Decimal(
+                  str(fees["userAddRate"])
+              )
+
+              # No aligned-quote discount assumed.
+              taker = (
+                  base_taker
+                  * hip3_multiplier
+                  * growth_multiplier
+                  * (Decimal("1") - referral)
+              )
+
+              if base_maker > 0:
+                  maker = (
+                      base_maker
+                      * hip3_multiplier
+                      * growth_multiplier
+                      * (Decimal("1") - referral)
+                  )
               else:
-                  try:
-                      report["account_user_fees"] = post({
-                          "type": "userFees",
-                          "user": wallet
-                      })
-                      print("\nACCOUNT FEES:")
-                      print(json.dumps(
-                          report["account_user_fees"],
-                          indent=2
-                      ))
-                  except Exception as e:
-                      report["errors"].append({
-                          "section": "userFees",
-                          "error": repr(e)
-                      })
+                  maker = base_maker * growth_multiplier
+
+              notional = Decimal("500")
+
+              report["effective_market_fees"] = {
+                  "growth_mode": growth,
+                  "deployer_fee_scale": str(scale),
+                  "hip3_multiplier": str(hip3_multiplier),
+                  "growth_multiplier": str(growth_multiplier),
+                  "account_base_taker_rate": str(base_taker),
+                  "account_base_maker_rate": str(base_maker),
+                  "referral_discount": str(referral),
+                  "aligned_quote_discount_assumed": False,
+                  "effective_taker_rate": str(taker),
+                  "effective_taker_percent": str(taker * 100),
+                  "effective_maker_rate": str(maker),
+                  "effective_maker_percent": str(maker * 100),
+                  "example_500_usd_notional": {
+                      "taker_entry": str(taker * notional),
+                      "taker_exit": str(taker * notional),
+                      "taker_round_trip": str(
+                          taker * notional * 2
+                      ),
+                      "maker_entry": str(maker * notional),
+                      "maker_exit": str(maker * notional),
+                      "maker_round_trip": str(
+                          maker * notional * 2
+                      )
+                  },
+                  "limitations": [
+                      "USDC aligned-quote discount is not assumed.",
+                      "Funding, spread and slippage are excluded.",
+                      "Actual execution fee records are final."
+                  ]
+              }
+
+              print("EFFECTIVE USDJPY FEES:")
+              print(json.dumps(
+                  report["effective_market_fees"],
+                  indent=2
+              ))
+
+          except Exception as e:
+              report["errors"].append({
+                  "section": "fee_calculation",
+                  "error": repr(e)
+              })
+              raise
 
           with open(
               "hyperliquid-usdjpy-fee-report.json",
@@ -104,12 +181,12 @@ jobs:
           ) as f:
               json.dump(report, f, indent=2)
 
-          print("\nREPORT SAVED")
+          print("REPORT SAVED")
           PY
 
-      - name: Upload API report
+      - name: Upload fee report
         uses: actions/upload-artifact@v4
         with:
-          name: hyperliquid-usdjpy-fee-report
+          name: hyperliquid-usdjpy-effective-fee-report
           path: hyperliquid-usdjpy-fee-report.json
           retention-days: 14
