@@ -1,0 +1,233 @@
+
+name: Hyperliquid USDJPY Full Cost Snapshot
+
+on:
+  workflow_dispatch:
+    inputs:
+      wallet:
+        description: "Public Hyperliquid wallet address (0x...)"
+        required: true
+        type: string
+      notional:
+        description: "Position notional in USD"
+        required: true
+        default: "500"
+        type: string
+
+permissions:
+  contents: read
+
+jobs:
+  snapshot:
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - name: Collect funding, spread and account fees
+        env:
+          WALLET: ${{ inputs.wallet }}
+          NOTIONAL: ${{ inputs.notional }}
+        run: |
+          python - <<'PY'
+          import json
+          import os
+          import re
+          import statistics
+          import urllib.request
+          from datetime import datetime, timezone, timedelta
+          from decimal import Decimal
+
+          API = "https://api.hyperliquid.xyz/info"
+          COIN = "xyz:JPY"
+          D = Decimal
+
+          def post(payload):
+              body = json.dumps(payload).encode()
+              req = urllib.request.Request(
+                  API, data=body,
+                  headers={"Content-Type": "application/json"},
+                  method="POST"
+              )
+              with urllib.request.urlopen(req, timeout=30) as response:
+                  return json.loads(response.read().decode())
+
+          wallet = os.environ.get("WALLET", "").strip()
+          notional = D(os.environ.get("NOTIONAL", "500"))
+
+          if not re.fullmatch(r"0x[a-fA-F0-9]{40}", wallet):
+              raise SystemExit("Invalid public wallet address.")
+          if notional <= 0:
+              raise SystemExit("Notional must be greater than zero.")
+
+          now = datetime.now(timezone.utc)
+          start_ms = int((now - timedelta(days=7)).timestamp() * 1000)
+          end_ms = int(now.timestamp() * 1000)
+
+          report = {
+              "checked_at_utc": now.isoformat(),
+              "market": COIN,
+              "notional_usd": str(notional),
+              "lookback_days": 7,
+              "funding": None,
+              "order_book": None,
+              "account_fees": None,
+              "estimated_costs": None,
+              "errors": []
+          }
+
+          meta = post({"type": "meta", "dex": "xyz"})
+          market = next(
+              (m for m in meta.get("universe", [])
+               if m.get("name") in ("JPY", COIN)),
+              None
+          )
+          if market is None:
+              raise RuntimeError("JPY market not found in xyz metadata.")
+
+          fees = post({"type": "userFees", "user": wallet})
+          scale = D(str(market.get("deployerFeeScale", "1")))
+          growth = market.get("growthMode") == "enabled"
+          hip3_mult = scale + D("1") if scale < 1 else scale * D("2")
+          growth_mult = D("0.1") if growth else D("1")
+          referral = D(str(fees.get("activeReferralDiscount", "0")))
+          base_taker = D(str(fees["userCrossRate"]))
+          base_maker = D(str(fees["userAddRate"]))
+          taker = base_taker * hip3_mult * growth_mult * (1 - referral)
+          maker = base_maker * hip3_mult * growth_mult * (1 - referral)
+
+          report["account_fees"] = {
+              "base_taker_rate": str(base_taker),
+              "base_maker_rate": str(base_maker),
+              "growth_mode": growth,
+              "deployer_fee_scale": str(scale),
+              "hip3_multiplier": str(hip3_mult),
+              "growth_multiplier": str(growth_mult),
+              "referral_discount": str(referral),
+              "aligned_quote_discount_assumed": False,
+              "effective_taker_rate": str(taker),
+              "effective_taker_percent": str(taker * 100),
+              "effective_maker_rate": str(maker),
+              "effective_maker_percent": str(maker * 100)
+          }
+
+          try:
+              history = post({
+                  "type": "fundingHistory",
+                  "coin": COIN,
+                  "startTime": start_ms,
+                  "endTime": end_ms
+              })
+              history = history if isinstance(history, list) else []
+              records = sorted(
+                  [x for x in history if x.get("fundingRate") is not None],
+                  key=lambda x: int(x["time"])
+              )
+              rates = [D(str(x["fundingRate"])) for x in records]
+              times = [int(x["time"]) for x in records]
+              intervals = [
+                  (b - a) / 3600000
+                  for a, b in zip(times, times[1:]) if b > a
+              ]
+              total_rate = sum(rates, D("0"))
+
+              report["funding"] = {
+                  "records": len(rates),
+                  "latest_rate": str(rates[-1]) if rates else None,
+                  "latest_rate_percent": str(rates[-1] * 100) if rates else None,
+                  "sum_of_recorded_rates_7d": str(total_rate),
+                  "sum_percent_7d": str(total_rate * 100),
+                  "mean_rate_per_record": str(
+                      total_rate / len(rates) if rates else D("0")
+                  ),
+                  "median_record_interval_hours": (
+                      statistics.median(intervals) if intervals else None
+                  ),
+                  "estimated_7d_funding_usd": {
+                      "long_pnl": str(-notional * total_rate),
+                      "short_pnl": str(notional * total_rate)
+                  },
+                  "interpretation": (
+                      "Positive funding: longs generally pay shorts. "
+                      "Negative funding: shorts generally pay longs. "
+                      "Assumes constant notional."
+                  )
+              }
+          except Exception as exc:
+              report["errors"].append({
+                  "section": "funding", "error": repr(exc)
+              })
+
+          try:
+              book = post({"type": "l2Book", "coin": COIN})
+              bids, asks = book.get("levels", [[], []])
+              if not bids or not asks:
+                  raise RuntimeError("Order book has an empty side.")
+
+              bid = D(str(bids[0]["px"]))
+              ask = D(str(asks[0]["px"]))
+              mid = (bid + ask) / D("2")
+              spread = ask - bid
+              spread_bps = spread / mid * D("10000")
+              spread_cost = notional * spread / mid
+
+              report["order_book"] = {
+                  "snapshot_time_utc": datetime.fromtimestamp(
+                      int(book["time"]) / 1000, timezone.utc
+                  ).isoformat(),
+                  "best_bid": str(bid),
+                  "best_ask": str(ask),
+                  "mid_price": str(mid),
+                  "absolute_spread": str(spread),
+                  "spread_basis_points": str(spread_bps),
+                  "spread_percent": str(spread / mid * 100),
+                  "bid_top_level_size": bids[0].get("sz"),
+                  "ask_top_level_size": asks[0].get("sz"),
+                  "approx_round_trip_spread_cost_usd": str(spread_cost),
+                  "note": "One live snapshot; excludes market impact."
+              }
+          except Exception as exc:
+              report["errors"].append({
+                  "section": "order_book", "error": repr(exc)
+              })
+
+          fee_round_trip = notional * taker * 2
+          maker_round_trip = notional * maker * 2
+          spread_cost = (
+              D(report["order_book"]["approx_round_trip_spread_cost_usd"])
+              if report["order_book"] else None
+          )
+
+          report["estimated_costs"] = {
+              "taker_round_trip_fee_usd": str(fee_round_trip),
+              "maker_round_trip_fee_usd": str(maker_round_trip),
+              "taker_fee_plus_spread_usd": (
+                  str(fee_round_trip + spread_cost)
+                  if spread_cost is not None else None
+              ),
+              "maker_fee_plus_spread_usd": (
+                  str(maker_round_trip + spread_cost)
+                  if spread_cost is not None else None
+              ),
+              "excludes": [
+                  "Funding is separate and depends on holding time and direction.",
+                  "Spread is one live snapshot, not a historical average.",
+                  "Market impact, slippage and liquidation costs are excluded.",
+                  "Aligned quote-token discount is not assumed."
+              ]
+          }
+
+          with open("hyperliquid-usdjpy-full-cost-report.json", "w") as f:
+              json.dump(report, f, indent=2)
+
+          print(json.dumps(report, indent=2))
+          if report["errors"]:
+              raise SystemExit("A data section failed; inspect report artifact.")
+          PY
+
+      - name: Upload full cost report
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: hyperliquid-usdjpy-full-cost-report
+          path: hyperliquid-usdjpy-full-cost-report.json
+          if-no-files-found: warn
+          retention-days: 14
