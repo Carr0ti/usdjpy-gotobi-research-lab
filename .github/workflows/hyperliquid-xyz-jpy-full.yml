@@ -1,10 +1,11 @@
+
 name: Hyperliquid XYZ JPY Full Public Data
 
 on:
   workflow_dispatch:
     inputs:
       lookback_days:
-        description: "Requested history in days (candle endpoint still has a 5,000-bar cap)"
+        description: "Requested candle history in days; candle requests are paginated"
         required: true
         default: "90"
         type: choice
@@ -58,7 +59,10 @@ jobs:
       - name: Install dependencies
         run: |
           python -m pip install --upgrade pip
-          python -m pip install websocket-client
+          python -m pip install websocket-client pytest
+
+      - name: Run collector tests
+        run: python -m pytest -q
 
       - name: Run collector
         env:
