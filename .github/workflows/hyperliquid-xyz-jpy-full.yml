@@ -1,0 +1,80 @@
+name: Hyperliquid XYZ JPY Full Public Data
+
+on:
+  workflow_dispatch:
+    inputs:
+      lookback_days:
+        description: "Requested history in days (candle endpoint still has a 5,000-bar cap)"
+        required: true
+        default: "90"
+        type: choice
+        options:
+          - "30"
+          - "60"
+          - "90"
+          - "180"
+          - "365"
+      capture_seconds:
+        description: "Live WebSocket capture duration"
+        required: true
+        default: "300"
+        type: choice
+        options:
+          - "0"
+          - "60"
+          - "300"
+          - "600"
+          - "1800"
+          - "3600"
+      intervals:
+        description: "Candle intervals"
+        required: true
+        default: "1m,3m,5m,15m,30m,1h,2h,4h,8h,12h,1d,3d,1w,1M"
+        type: string
+
+permissions:
+  contents: read
+
+concurrency:
+  group: hyperliquid-xyz-jpy-full
+  cancel-in-progress: false
+
+jobs:
+  collect:
+    name: Collect public market data
+    runs-on: ubuntu-latest
+    timeout-minutes: 90
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+          cache: "pip"
+
+      - name: Install dependencies
+        run: |
+          python -m pip install --upgrade pip
+          python -m pip install websocket-client
+
+      - name: Run collector
+        env:
+          HYPERLIQUID_PUBLIC_ADDRESS: ${{ secrets.HYPERLIQUID_PUBLIC_ADDRESS }}
+        run: |
+          python scripts/hyperliquid_xyz_jpy_full_collector.py \
+            --lookback-days "${{ inputs.lookback_days }}" \
+            --capture-seconds "${{ inputs.capture_seconds }}" \
+            --intervals "${{ inputs.intervals }}" \
+            --output "hyperliquid_xyz_jpy_full"
+
+      - name: Upload collection artifact
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: hyperliquid-xyz-jpy-full-${{ github.run_number }}
+          path: hyperliquid_xyz_jpy_full/
+          if-no-files-found: warn
+          retention-days: 30
