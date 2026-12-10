@@ -1,13 +1,15 @@
+
 #!/usr/bin/env python3
 """
 Hyperliquid XYZ:JPY full public-data collector.
-Read-only: no private keys, signing, or trading orders.
 
-Important API limits:
-- candleSnapshot returns at most the latest 5,000 candles per request.
-- l2Book returns at most 20 levels per side.
-- recentTrades is a recent snapshot, not a historical trade archive.
-- WebSocket data is forward-only from the time this collector runs.
+READ-ONLY:
+- No private keys.
+- No signing.
+- No trading orders.
+
+Candle history is requested in pages because candleSnapshot returns
+at most 5,000 candles per request.
 """
 
 from __future__ import annotations
@@ -36,6 +38,23 @@ INTERVALS = [
 
 MAX_CANDLES = 5000
 MAX_FUNDING_PAGES = 1000
+CANDLE_PAGE_SIZE = MAX_CANDLES - 1
+
+INTERVAL_MS = {
+    "1m": 60_000,
+    "3m": 180_000,
+    "5m": 300_000,
+    "15m": 900_000,
+    "30m": 1_800_000,
+    "1h": 3_600_000,
+    "2h": 7_200_000,
+    "4h": 14_400_000,
+    "8h": 28_800_000,
+    "12h": 43_200_000,
+    "1d": 86_400_000,
+    "3d": 259_200_000,
+    "1w": 604_800_000,
+}
 
 
 def utc_now_ms() -> int:
@@ -72,13 +91,19 @@ def api_post(payload: dict[str, Any], timeout: int = 30) -> Any:
         with urllib.request.urlopen(request, timeout=timeout) as response:
             raw = response.read()
             if response.status != 200:
-                raise RuntimeError(f"Hyperliquid HTTP status {response.status}")
+                raise RuntimeError(
+                    f"Hyperliquid HTTP status {response.status}"
+                )
             return json.loads(raw.decode("utf-8"))
     except urllib.error.HTTPError as exc:
         detail = exc.read().decode("utf-8", errors="replace")
-        raise RuntimeError(f"Hyperliquid HTTP {exc.code}: {detail[:1000]}") from exc
+        raise RuntimeError(
+            f"Hyperliquid HTTP {exc.code}: {detail[:1000]}"
+        ) from exc
     except urllib.error.URLError as exc:
-        raise RuntimeError(f"Hyperliquid connection error: {exc}") from exc
+        raise RuntimeError(
+            f"Hyperliquid connection error: {exc}"
+        ) from exc
 
 
 def save_endpoint(
@@ -123,7 +148,6 @@ def collect_metadata(output_dir: Path) -> dict[str, Any]:
         {"type": "metaAndAssetCtxs", "dex": DEX},
     )
 
-    # Keep the raw meta endpoint response too.
     meta = save_endpoint(
         output_dir,
         "meta.json",
@@ -133,9 +157,8 @@ def collect_metadata(output_dir: Path) -> dict[str, Any]:
     market, asset_index = find_market(meta)
 
     if market is None:
-        # Some API responses may expose the qualified coin differently.
         raise RuntimeError(
-            f"Could not find {COIN} in the {DEX!r} perp metadata. "
+            f"Could not find {COIN} in {DEX!r} perp metadata. "
             "Inspect meta.json before proceeding."
         )
 
@@ -178,6 +201,157 @@ def collect_metadata(output_dir: Path) -> dict[str, Any]:
     }
 
 
+def candle_filename(interval: str) -> str:
+    # Avoid case-insensitive filename collisions between 1m and 1M.
+    if interval == "1M":
+        return "candles_1month.json"
+    return f"candles_{interval}.json"
+
+
+def month_start_ms(timestamp_ms: int) -> int:
+    dt = datetime.fromtimestamp(timestamp_ms / 1000, tz=timezone.utc)
+    month = datetime(dt.year, dt.month, 1, tzinfo=timezone.utc)
+    return int(month.timestamp() * 1000)
+
+
+def next_month_ms(timestamp_ms: int) -> int:
+    dt = datetime.fromtimestamp(timestamp_ms / 1000, tz=timezone.utc)
+    if dt.month == 12:
+        nxt = datetime(dt.year + 1, 1, 1, tzinfo=timezone.utc)
+    else:
+        nxt = datetime(dt.year, dt.month + 1, 1, tzinfo=timezone.utc)
+    return int(nxt.timestamp() * 1000)
+
+
+def expected_candle_times(
+    interval: str,
+    start_ms: int,
+    end_ms: int,
+) -> list[int]:
+    if end_ms < start_ms:
+        return []
+
+    if interval == "1M":
+        cursor = month_start_ms(start_ms)
+        if cursor < start_ms:
+            cursor = next_month_ms(cursor)
+
+        values = []
+        while cursor <= end_ms:
+            values.append(cursor)
+            cursor = next_month_ms(cursor)
+        return values
+
+    step = INTERVAL_MS[interval]
+    first = ((start_ms + step - 1) // step) * step
+    last = (end_ms // step) * step
+
+    if first > last:
+        return []
+
+    return list(range(first, last + 1, step))
+
+
+def collect_interval_candles(
+    interval: str,
+    start_ms: int,
+    end_ms: int,
+) -> dict[str, Any]:
+    expected = expected_candle_times(interval, start_ms, end_ms)
+    if not expected:
+        return {
+            "candles": [],
+            "pages": 0,
+            "expected_count": 0,
+            "missing_timestamps": [],
+            "coverage_complete": True,
+            "errors": [],
+        }
+
+    if interval == "1M":
+        # Monthly bars are far below the endpoint cap for supported
+        # lookback periods. Use one request to preserve calendar boundaries.
+        pages = [(expected[0], expected[-1])]
+    else:
+        step = INTERVAL_MS[interval]
+        pages = []
+        index = 0
+
+        while index < len(expected):
+            page_last_index = min(
+                index + CANDLE_PAGE_SIZE - 1,
+                len(expected) - 1,
+            )
+            pages.append((expected[index], expected[page_last_index]))
+            index = page_last_index + 1
+
+    by_timestamp: dict[int, dict[str, Any]] = {}
+    errors: list[str] = []
+
+    for page_number, (page_start, page_end) in enumerate(pages, start=1):
+        payload = {
+            "type": "candleSnapshot",
+            "req": {
+                "coin": COIN,
+                "interval": interval,
+                "startTime": page_start,
+                "endTime": page_end,
+            },
+        }
+
+        try:
+            batch = api_post(payload)
+            if not isinstance(batch, list):
+                raise RuntimeError(
+                    f"Page {page_number} returned a non-list response."
+                )
+
+            if len(batch) >= MAX_CANDLES:
+                errors.append(
+                    f"Page {page_number} returned {len(batch)} candles; "
+                    "the endpoint cap may have truncated this page."
+                )
+
+            for candle in batch:
+                if not isinstance(candle, dict):
+                    continue
+                timestamp = candle.get("t")
+                if isinstance(timestamp, (int, float)):
+                    by_timestamp[int(timestamp)] = candle
+
+            print(
+                f"    {interval} page {page_number}/{len(pages)}: "
+                f"{len(batch)} returned",
+                flush=True,
+            )
+        except Exception as exc:
+            errors.append(f"Page {page_number}: {exc}")
+
+        if page_number < len(pages):
+            time.sleep(0.15)
+
+    candles = [
+        by_timestamp[key]
+        for key in sorted(by_timestamp)
+    ]
+
+    returned_times = set(by_timestamp)
+    missing = [
+        timestamp
+        for timestamp in expected
+        if timestamp not in returned_times
+    ]
+
+    return {
+        "candles": candles,
+        "pages": len(pages),
+        "expected_count": len(expected),
+        "missing_timestamps": missing,
+        "coverage_complete": not missing and not errors,
+        "errors": errors,
+    }
+
+
 def collect_candles(
     output_dir: Path,
     lookback_days: int,
@@ -188,21 +362,17 @@ def collect_candles(
     results: dict[str, Any] = {}
 
     for interval in intervals:
-        filename = f"candles_{interval}.json"
-        payload = {
-            "type": "candleSnapshot",
-            "req": {
-                "coin": COIN,
-                "interval": interval,
-                "startTime": requested_start_ms,
-                "endTime": end_ms,
-            },
-        }
+        filename = candle_filename(interval)
+        print(f"Collecting {interval} candles with pagination ...", flush=True)
 
         try:
-            candles = save_endpoint(output_dir, filename, payload)
-            if not isinstance(candles, list):
-                candles = []
+            collected = collect_interval_candles(
+                interval,
+                requested_start_ms,
+                end_ms,
+            )
+            candles = collected["candles"]
+            write_json(output_dir / filename, candles)
 
             first_time = candles[0].get("t") if candles else None
             last_time = candles[-1].get("t") if candles else None
@@ -210,26 +380,46 @@ def collect_candles(
             results[interval] = {
                 "file": filename,
                 "count": len(candles),
+                "pages": collected["pages"],
+                "expected_count": collected["expected_count"],
+                "missing_count": len(collected["missing_timestamps"]),
+                "missing_timestamps_sample": (
+                    collected["missing_timestamps"][:20]
+                ),
+                "coverage_complete": collected["coverage_complete"],
+                "errors": collected["errors"],
                 "requested_start": iso_time(requested_start_ms),
                 "requested_end": iso_time(end_ms),
-                "first_candle_time": iso_time(first_time) if first_time else None,
-                "last_candle_time": iso_time(last_time) if last_time else None,
-                "hit_5000_limit": len(candles) >= MAX_CANDLES,
-                "coverage_note": (
-                    "The endpoint returned 5,000 candles. Older requested "
-                    "history may be missing."
-                    if len(candles) >= MAX_CANDLES
-                    else "Returned fewer than 5,000 candles; verify actual coverage."
+                "first_candle_time": (
+                    iso_time(first_time) if first_time is not None else None
+                ),
+                "last_candle_time": (
+                    iso_time(last_time) if last_time is not None else None
+                ),
+                "hit_5000_limit_on_any_page": any(
+                    "endpoint cap may have truncated" in error
+                    for error in collected["errors"]
                 ),
             }
+
             print(
-                f"  {interval}: {len(candles)} candles"
-                + (" (5,000 cap reached)" if len(candles) >= MAX_CANDLES else ""),
+                f"  {interval}: {len(candles)} candles from "
+                f"{collected['pages']} page(s); "
+                f"{len(collected['missing_timestamps'])} expected timestamps "
+                "not returned.",
                 flush=True,
             )
         except Exception as exc:
-            results[interval] = {"error": str(exc)}
-            print(f"  WARNING {interval}: {exc}", file=sys.stderr, flush=True)
+            results[interval] = {
+                "file": filename,
+                "error": str(exc),
+                "coverage_complete": False,
+            }
+            print(
+                f"  WARNING {interval}: {exc}",
+                file=sys.stderr,
+                flush=True,
+            )
 
         time.sleep(0.15)
 
@@ -325,13 +515,21 @@ def collect_snapshot_data(
             result[filename] = {"ok": True}
             if filename == "l2_book.json" and isinstance(data, dict):
                 levels = data.get("levels", [])
-                result[filename]["bid_levels"] = len(levels[0]) if len(levels) > 0 else 0
-                result[filename]["ask_levels"] = len(levels[1]) if len(levels) > 1 else 0
+                result[filename]["bid_levels"] = (
+                    len(levels[0]) if len(levels) > 0 else 0
+                )
+                result[filename]["ask_levels"] = (
+                    len(levels[1]) if len(levels) > 1 else 0
+                )
             elif isinstance(data, list):
                 result[filename]["records"] = len(data)
         except Exception as exc:
             result[filename] = {"error": str(exc)}
-            print(f"WARNING {filename}: {exc}", file=sys.stderr, flush=True)
+            print(
+                f"WARNING {filename}: {exc}",
+                file=sys.stderr,
+                flush=True,
+            )
 
         time.sleep(0.15)
 
@@ -339,18 +537,24 @@ def collect_snapshot_data(
         address = public_address.strip()
         if not address.startswith("0x") or len(address) != 42:
             result["user_fees.json"] = {
-                "error": "Public address format is invalid; expected 0x plus 40 hex characters."
+                "error": (
+                    "Public address format is invalid; expected "
+                    "0x plus 40 hex characters."
+                )
             }
         else:
             try:
-                fees = save_endpoint(
+                save_endpoint(
                     output_dir,
                     "user_fees.json",
                     {"type": "userFees", "user": address},
                 )
                 result["user_fees.json"] = {
                     "ok": True,
-                    "note": "Account-specific fee response; verify applicability to xyz:JPY.",
+                    "note": (
+                        "Account-specific fee response; verify applicability "
+                        "to xyz:JPY."
+                    ),
                 }
             except Exception as exc:
                 result["user_fees.json"] = {"error": str(exc)}
@@ -363,7 +567,10 @@ def collect_websocket(
     capture_seconds: int,
 ) -> dict[str, Any]:
     if capture_seconds <= 0:
-        return {"enabled": False, "reason": "Capture duration set to zero."}
+        return {
+            "enabled": False,
+            "reason": "Capture duration set to zero.",
+        }
 
     try:
         import websocket
@@ -373,7 +580,10 @@ def collect_websocket(
             "error": "websocket-client is not installed.",
         }
 
-    print(f"Starting WebSocket capture for {capture_seconds} seconds ...", flush=True)
+    print(
+        f"Starting WebSocket capture for {capture_seconds} seconds ...",
+        flush=True,
+    )
 
     subscriptions = [
         {"type": "trades", "coin": COIN},
@@ -390,7 +600,11 @@ def collect_websocket(
         ws.settimeout(2)
 
         for subscription in subscriptions:
-            ws.send(json.dumps({"method": "subscribe", "subscription": subscription}))
+            ws.send(
+                json.dumps(
+                    {"method": "subscribe", "subscription": subscription}
+                )
+            )
 
         while time.time() - start < capture_seconds:
             try:
@@ -464,7 +678,9 @@ def archive_reference_manifest() -> dict[str, Any]:
             "S3 access is requester-pays and can incur data-transfer charges.",
             "This workflow does not download these archives or configure AWS credentials.",
         ],
-        "official_documentation": "https://hyperliquid.gitbook.io/hyperliquid-docs/historical-data",
+        "official_documentation": (
+            "https://hyperliquid.gitbook.io/hyperliquid-docs/historical-data"
+        ),
     }
 
 
@@ -492,7 +708,11 @@ def main() -> int:
     if args.capture_seconds < 0 or args.capture_seconds > 3600:
         parser.error("--capture-seconds must be between 0 and 3600.")
 
-    intervals = [value.strip() for value in args.intervals.split(",") if value.strip()]
+    intervals = [
+        value.strip()
+        for value in args.intervals.split(",")
+        if value.strip()
+    ]
     invalid = sorted(set(intervals) - set(INTERVALS))
     if invalid:
         parser.error(f"Unsupported intervals: {invalid}")
@@ -526,7 +746,9 @@ def main() -> int:
             "asset_index": metadata["asset_index"],
         }
     except Exception as exc:
-        report["fatal_error"] = f"Market metadata validation failed: {exc}"
+        report["fatal_error"] = (
+            f"Market metadata validation failed: {exc}"
+        )
         report["finished_at"] = iso_time()
         write_json(output_dir / "collection_report.json", report)
         print(report["fatal_error"], file=sys.stderr)
@@ -539,10 +761,16 @@ def main() -> int:
     )
 
     try:
-        report["funding"] = collect_funding(output_dir, args.lookback_days)
+        report["funding"] = collect_funding(
+            output_dir,
+            args.lookback_days,
+        )
     except Exception as exc:
         report["funding"] = {"error": str(exc)}
-        print(f"WARNING funding history: {exc}", file=sys.stderr)
+        print(
+            f"WARNING funding history: {exc}",
+            file=sys.stderr,
+        )
 
     report["snapshots"] = collect_snapshot_data(
         output_dir,
@@ -555,10 +783,16 @@ def main() -> int:
     )
 
     report["historical_archive"] = archive_reference_manifest()
-    write_json(output_dir / "historical_archive_manifest.json", report["historical_archive"])
+    write_json(
+        output_dir / "historical_archive_manifest.json",
+        report["historical_archive"],
+    )
 
     report["finished_at"] = iso_time()
-    report["duration_seconds"] = round((utc_now_ms() - started) / 1000, 2)
+    report["duration_seconds"] = round(
+        (utc_now_ms() - started) / 1000,
+        2,
+    )
 
     write_json(output_dir / "collection_report.json", report)
 
