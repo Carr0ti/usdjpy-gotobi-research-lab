@@ -59,12 +59,12 @@ jobs:
       - name: Install dependencies
         run: |
           python -m pip install --upgrade pip
-          python -m pip install websocket-client pytest
+          python -m pip install -r requirements.txt websocket-client
 
-      - name: Run collector tests
+      - name: Run project tests
         run: python -m pytest -q
 
-      - name: Run collector
+      - name: Run Hyperliquid collector
         env:
           HYPERLIQUID_PUBLIC_ADDRESS: ${{ secrets.HYPERLIQUID_PUBLIC_ADDRESS }}
         run: |
