@@ -1,0 +1,44 @@
+
+name: Hugging Face XYZ JPY Raw Fills Audit
+
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: huggingface-xyz-jpy-fills-audit
+  cancel-in-progress: false
+
+jobs:
+  audit:
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: Install dependencies
+        run: |
+          python -m pip install --upgrade pip
+          pip install requests
+
+      - name: Audit free Hugging Face raw fills
+        run: |
+          python scripts/audit_huggingface_xyz_jpy_fills.py
+
+      - name: Upload audit report
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: huggingface-xyz-jpy-fills-audit
+          path: artifacts/huggingface_xyz_jpy_fills/
+          if-no-files-found: warn
+          retention-days: 30
