@@ -1,4 +1,3 @@
-
 name: Build Hyperliquid XYZ JPY Historical Dataset
 
 on:
@@ -13,7 +12,7 @@ concurrency:
 
 jobs:
   build:
-    name: Build consolidated research dataset
+    name: Build dataset and run initial backtest
     runs-on: ubuntu-latest
     timeout-minutes: 90
 
@@ -41,5 +40,18 @@ jobs:
         with:
           name: hyperliquid-xyz-jpy-consolidated-dataset
           path: artifacts/hyperliquid_xyz_jpy_dataset/
+          if-no-files-found: warn
+          retention-days: 30
+
+      - name: Run data-quality-aware Gotobi backtest
+        run: |
+          python scripts/backtest_hyperliquid_xyz_jpy_dataset.py
+
+      - name: Upload backtest results
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: hyperliquid-xyz-jpy-initial-backtest
+          path: artifacts/hyperliquid_xyz_jpy_backtest/
           if-no-files-found: warn
           retention-days: 30
