@@ -1,0 +1,45 @@
+
+name: Build Hyperliquid XYZ JPY Historical Dataset
+
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: build-hyperliquid-xyz-jpy-dataset
+  cancel-in-progress: false
+
+jobs:
+  build:
+    name: Build consolidated research dataset
+    runs-on: ubuntu-latest
+    timeout-minutes: 90
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: Install dependencies
+        run: |
+          python -m pip install --upgrade pip
+          python -m pip install requests duckdb
+
+      - name: Build historical dataset
+        run: |
+          python scripts/build_hyperliquid_xyz_jpy_dataset.py
+
+      - name: Upload consolidated dataset
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: hyperliquid-xyz-jpy-consolidated-dataset
+          path: artifacts/hyperliquid_xyz_jpy_dataset/
+          if-no-files-found: warn
+          retention-days: 30
