@@ -1,4 +1,5 @@
-name: Build Hyperliquid XYZ JPY Historical Dataset
+
+name: Build Hyperliquid XYZ JPY Dataset and Event Study V2
 
 on:
   workflow_dispatch:
@@ -12,7 +13,7 @@ concurrency:
 
 jobs:
   build:
-    name: Build dataset and run initial backtest
+    name: Build dataset and run sparse-trade-aware event study
     runs-on: ubuntu-latest
     timeout-minutes: 90
 
@@ -43,15 +44,15 @@ jobs:
           if-no-files-found: warn
           retention-days: 30
 
-      - name: Run data-quality-aware Gotobi backtest
+      - name: Run sparse-trade-aware Gotobi event study V2
         run: |
-          python scripts/backtest_hyperliquid_xyz_jpy_dataset.py
+          python scripts/backtest_hyperliquid_xyz_jpy_event_study_v2.py
 
-      - name: Upload backtest results
+      - name: Upload event study V2 results
         if: always()
         uses: actions/upload-artifact@v4
         with:
-          name: hyperliquid-xyz-jpy-initial-backtest
-          path: artifacts/hyperliquid_xyz_jpy_backtest/
+          name: hyperliquid-xyz-jpy-event-study-v2
+          path: artifacts/hyperliquid_xyz_jpy_event_study_v2/
           if-no-files-found: warn
           retention-days: 30
