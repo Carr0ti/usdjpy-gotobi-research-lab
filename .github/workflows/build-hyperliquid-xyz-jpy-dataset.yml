@@ -1,5 +1,5 @@
 
-name: Build Hyperliquid XYZ JPY Dataset and Event Study V2
+name: Build Hyperliquid XYZ JPY Dataset and Event Study V3
 
 on:
   workflow_dispatch:
@@ -13,7 +13,7 @@ concurrency:
 
 jobs:
   build:
-    name: Build dataset and run sparse-trade-aware event study
+    name: Build dataset and run Gotobi event study V3
     runs-on: ubuntu-latest
     timeout-minutes: 90
 
@@ -44,15 +44,15 @@ jobs:
           if-no-files-found: warn
           retention-days: 30
 
-      - name: Run sparse-trade-aware Gotobi event study V2
+      - name: Run Gotobi event study V3
         run: |
-          python scripts/backtest_hyperliquid_xyz_jpy_event_study_v2.py
+          python scripts/backtest_hyperliquid_xyz_jpy_event_study_v3.py
 
-      - name: Upload event study V2 results
+      - name: Upload event study V3 results
         if: always()
         uses: actions/upload-artifact@v4
         with:
-          name: hyperliquid-xyz-jpy-event-study-v2
-          path: artifacts/hyperliquid_xyz_jpy_event_study_v2/
+          name: hyperliquid-xyz-jpy-event-study-v3
+          path: artifacts/hyperliquid_xyz_jpy_event_study_v3/
           if-no-files-found: warn
           retention-days: 30
