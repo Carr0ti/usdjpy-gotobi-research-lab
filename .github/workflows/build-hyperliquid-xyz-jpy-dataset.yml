@@ -1,5 +1,5 @@
 
-name: Build Hyperliquid XYZ JPY Dataset and Event Study V3
+name: Hyperliquid XYZ JPY Historical Coverage Audit V4
 
 on:
   workflow_dispatch:
@@ -8,14 +8,14 @@ permissions:
   contents: read
 
 concurrency:
-  group: build-hyperliquid-xyz-jpy-dataset
+  group: hyperliquid-xyz-jpy-coverage-v4
   cancel-in-progress: false
 
 jobs:
-  build:
-    name: Build dataset and run Gotobi event study V3
+  audit:
+    name: Build recent dataset and audit full-year history
     runs-on: ubuntu-latest
-    timeout-minutes: 90
+    timeout-minutes: 120
 
     steps:
       - name: Checkout repository
@@ -31,28 +31,28 @@ jobs:
           python -m pip install --upgrade pip
           python -m pip install requests duckdb
 
-      - name: Build historical dataset
+      - name: Build recent consolidated dataset
         run: |
           python scripts/build_hyperliquid_xyz_jpy_dataset.py
 
-      - name: Upload consolidated dataset
+      - name: Upload recent consolidated dataset
         if: always()
         uses: actions/upload-artifact@v4
         with:
-          name: hyperliquid-xyz-jpy-consolidated-dataset
+          name: hyperliquid-xyz-jpy-recent-dataset-v4
           path: artifacts/hyperliquid_xyz_jpy_dataset/
           if-no-files-found: warn
           retention-days: 30
 
-      - name: Run Gotobi event study V3
+      - name: Audit full-year historical coverage
         run: |
-          python scripts/backtest_hyperliquid_xyz_jpy_event_study_v3.py
+          python scripts/audit_hyperliquid_xyz_jpy_historical_coverage_v4.py
 
-      - name: Upload event study V3 results
+      - name: Upload V4 historical coverage audit
         if: always()
         uses: actions/upload-artifact@v4
         with:
-          name: hyperliquid-xyz-jpy-event-study-v3
-          path: artifacts/hyperliquid_xyz_jpy_event_study_v3/
+          name: hyperliquid-xyz-jpy-coverage-audit-v4
+          path: artifacts/hyperliquid_xyz_jpy_coverage_v4/
           if-no-files-found: warn
           retention-days: 30
